@@ -347,13 +347,16 @@ function startPoll(id){
   clearInterval(timer);
   timer = setInterval(async () => {
     try{
-      const job = await api('api/jobs/' + id);
-      if(!cur || cur.id !== job.id) return;
-      cur = job; renderJob(job);
-      if(['ready','done','failed'].includes(job.status) && !job._pollStop){
-        if(job.status !== 'ready'){ /* 停轮询 */ }
+      // 轮询只要轻量信息（不带几千句字幕），页面才不卡
+      const light = await api('api/jobs/' + id + '?light=1');
+      if(!cur || cur.id !== light.id) return;
+      const settled = ['ready','done','failed','cancelled'].includes(light.status);
+      if(settled){
+        const full = await api('api/jobs/' + id);   // 结束了拿一次全量
+        cur = full; renderJob(full); clearInterval(timer); return;
       }
-      if(['ready','done','failed','cancelled'].includes(job.status)) clearInterval(timer);
+      cur = Object.assign({}, cur, light);
+      renderJob(cur);
     }catch(e){ clearInterval(timer); }
   }, 1500);
 }
@@ -386,8 +389,10 @@ function renderJob(job){
     $('resultCard').classList.add('hidden');
   }
   if(cues.length){
-    $('cueCount').textContent = '共 ' + cues.length + ' 句';
-    $('cues').innerHTML = cues.map((c,i)=>`
+    const sig = job.id + '|' + cues.length + '|' + (cues[cues.length-1] || {}).text;
+    if($('cues').dataset.sig !== sig){               // 没变就别重画，几千句很有关系
+      $('cueCount').textContent = '共 ' + cues.length + ' 句';
+      $('cues').innerHTML = cues.map((c,i)=>`
       <div class="cue">
         <span class="ts" data-i="${i}">${fmt(c.start)}</span>
         <span class="txt">${escapeHtml(c.text)}</span>
@@ -396,6 +401,8 @@ function renderJob(job){
           <button class="small ghost" data-clip="${i}">切这段</button>
         </span>
       </div>`).join('');
+      $('cues').dataset.sig = sig;
+    }
   }
 }
 function escapeHtml(s){ return (s||'').replace(/[&<>"]/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m])); }
@@ -456,8 +463,11 @@ $('btnStop').onclick = async () => {
   $('btnStop').disabled = true;
   $('btnStop').textContent = '停止中…';
   try{
-    await api(`api/jobs/${cur.id}/cancel`, {method:'POST'});
-    startPoll(cur.id);                 // 继续轮询，等服务端把状态改成「已停止」
+    const r = await api(`api/jobs/${cur.id}/cancel`, {method:'POST'});
+    if(r && r.job){ cur = Object.assign({}, cur, r.job); }
+    cur.status = 'cancelled'; cur.message = (r && r.job && r.job.message) || '已停止';
+    renderJob(cur);
+    clearInterval(timer);              // 已经停了，别再轮询
   }catch(e){ toast(e.message); }
   finally{
     setTimeout(()=>{ $('btnStop').disabled = false; $('btnStop').textContent = '停止'; }, 1500);

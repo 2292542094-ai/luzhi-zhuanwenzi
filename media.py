@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 FFMPEG = os.environ.get("ASR_FFMPEG", "ffmpeg")
@@ -14,13 +15,30 @@ class MediaError(RuntimeError):
     pass
 
 
-def _run(args: list[str], timeout: int = 7200) -> subprocess.CompletedProcess:
-    p = subprocess.run(
-        args, capture_output=True, text=True, errors="replace", timeout=timeout
-    )
-    if p.returncode != 0:
-        raise MediaError((p.stderr or p.stdout or "ffmpeg failed")[-500:])
-    return p
+def _run(args: list[str], timeout: int = 7200, should_stop=None) -> subprocess.CompletedProcess:
+    """跑 ffmpeg；给了 should_stop 就边跑边看，用户点停止能立刻杀掉进程，不用等它跑完。"""
+    if should_stop is None:
+        p = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout)
+        if p.returncode != 0:
+            raise MediaError((p.stderr or p.stdout or "ffmpeg failed")[-500:])
+        return p
+    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            text=True, errors="replace")
+    deadline = time.time() + timeout
+    while proc.poll() is None:
+        if should_stop():
+            proc.kill()
+            proc.wait()
+            raise MediaError("已停止")
+        if time.time() > deadline:
+            proc.kill()
+            proc.wait()
+            raise MediaError("ffmpeg 超时")
+        time.sleep(0.2)
+    err = (proc.stderr.read() if proc.stderr else "") or ""
+    if proc.returncode != 0:
+        raise MediaError(err[-500:] or "ffmpeg failed")
+    return subprocess.CompletedProcess(args, 0, "", err)
 
 
 def probe(path: str | Path) -> dict:
@@ -65,7 +83,8 @@ def probe(path: str | Path) -> dict:
 
 
 def extract_wav(src: str | Path, dst: str | Path,
-                start: float | None = None, end: float | None = None) -> Path:
+                start: float | None = None, end: float | None = None,
+                should_stop=None) -> Path:
     """抽 16k 单声道 wav。给了 start/end 就只抽这一段（省时间）。"""
     dst = Path(dst)
     base = float(start or 0)
@@ -77,7 +96,7 @@ def extract_wav(src: str | Path, dst: str | Path,
     if end is not None and float(end) > base:
         args += ["-t", f"{float(end) - base:.3f}"]
     args += ["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dst)]
-    _run(args)
+    _run(args, should_stop=should_stop)
     return dst
 
 

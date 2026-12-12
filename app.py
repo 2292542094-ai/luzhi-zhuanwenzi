@@ -178,6 +178,14 @@ def do_batch(pairs: list[tuple[str, str]], language: str = "zh") -> None:
                          message=f"{type(e).__name__}: {e}"[:300])
 
 
+def _mark_cancelled(jid: str, message: str = "已停止（这段没转完，重新转即可）") -> None:
+    """已经在别处标成 cancelled 就别覆盖，避免「正在停止…」这种中间态留在页面上。"""
+    job = store.load(jid) or {}
+    if job.get("status") == "cancelled":
+        return
+    store.update(jid, status="cancelled", message=message)
+
+
 def worker_loop():
     while True:
         task = Q.get()
@@ -297,8 +305,17 @@ def do_transcribe(jid: str, start, end, language: str) -> None:
     if end <= start:
         end = start + 60
     store.update(jid, status="transcribing", progress=0.0, message="抽取音频")
+    check_stop(jid)
     wav = d / "audio.wav"
-    media.extract_wav(src, wav, start if start > 0 else None, end)
+    try:
+        # 长录屏抽音频要一两分钟，这期间点停止也得立刻停：直接杀掉 ffmpeg
+        media.extract_wav(src, wav, start if start > 0 else None, end,
+                          should_stop=lambda: stop_event(jid).is_set())
+    except media.MediaError as e:
+        if "已停止" in str(e):
+            _mark_cancelled(jid)
+            return
+        raise
     seg_dur = media.probe(wav)["duration"] or (end - start)
     eng = engines.get_engine()
     store.update(jid, message=f"识别中（{eng.name}）")
@@ -338,10 +355,10 @@ def do_transcribe(jid: str, start, end, language: str) -> None:
                 wav.unlink()
             except OSError:
                 pass
-            store.update(jid, status="cancelled", message="已停止（这段没转完，重新转即可）")
+            _mark_cancelled(jid)
             return
     if isinstance(box.get("err"), Stopped):
-        store.update(jid, status="cancelled", message="已停止（这段没转完，重新转即可）")
+        _mark_cancelled(jid)
         return
     if box.get("err"):
         raise box["err"]
@@ -439,11 +456,12 @@ async def api_jobs(limit: int = 30):
 
 
 @app.get("/api/jobs/{jid}", dependencies=[Depends(require_auth)])
-async def api_job(jid: str):
+async def api_job(jid: str, light: int = 0):
+    """light=1 只给状态和进度，不带字幕正文——轮询用它，页面才不会因为几千句话卡住。"""
     job = store.load(jid)
     if not job:
         raise HTTPException(status_code=404, detail="没有这个任务")
-    return job
+    return trim(job) if light else job
 
 
 def trim(job: dict) -> dict:
@@ -467,8 +485,8 @@ async def api_cancel(jid: str):
     if job.get("status") in ("done", "failed", "cancelled", "ready"):
         return {"ok": True, "job": trim(job)}
     stop_event(jid).set()
-    store.update(jid, message="正在停止…")
-    return {"ok": True, "job": trim(job)}
+    _mark_cancelled(jid)            # 立刻标成已停止，页面下一次轮询就看到，不等后台线程收尾
+    return {"ok": True, "job": trim(store.load(jid) or job)}
 
 
 @app.post("/api/jobs/{jid}/transcribe", dependencies=[Depends(require_auth)])
