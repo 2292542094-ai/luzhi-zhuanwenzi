@@ -42,6 +42,7 @@
   button.sun:disabled{opacity:.55;box-shadow:none}
   button.small{padding:6px 11px;font-size:13px;border-radius:10px}
   button:disabled{opacity:.5;cursor:not-allowed}
+  #btnStop:not(:disabled){background:#fff;border-color:var(--accent);color:var(--accent);font-weight:600}
   .muted{color:var(--muted);font-size:13px}
   .hint{font-size:12.5px;color:var(--muted);margin-top:8px;line-height:1.5}
   .label{font-size:12.5px;color:var(--muted);margin-bottom:6px}
@@ -159,7 +160,7 @@ https://www.bilibili.com/video/BV..." style="width:100%;box-sizing:border-box"><
           <option value="">自动判断</option>
         </select>
         <button class="primary" id="btnGo">开始识别</button>
-        <button class="small" id="btnStop" style="display:none">停止</button>
+        <button class="small" id="btnStop" disabled>停止</button>
       </div>
       <div class="bar"><i id="prog"></i></div>
       <div class="hint" id="jobMsg"></div>
@@ -369,7 +370,13 @@ function renderJob(job){
 
   const busy = ['queued','downloading','working','transcribing'].includes(job.status);
   $('btnGo').disabled = busy || !(job.status === 'ready' || job.status === 'done');
-  $('btnStop').style.display = busy ? '' : 'none';
+  const sb = $('btnStop');
+  sb.disabled = !busy;
+  sb.style.display = '';
+  sb.style.background = busy ? '#fff' : '#eef4fa';
+  sb.style.color = busy ? '#2a6ea8' : '#5a7893';
+  sb.style.border = busy ? '1px solid #2a6ea8' : '1px solid transparent';
+  sb.style.fontWeight = busy ? '600' : '400';
 
   const pw = $('playerWrap');
   if(job.status === 'downloading' || job.status === 'queued' || job.status === 'working'){
