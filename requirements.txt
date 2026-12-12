@@ -1,0 +1,7 @@
+fastapi>=0.115
+uvicorn>=0.30
+python-multipart>=0.0.9
+python-docx>=1.1
+yt-dlp>=2024.8.6
+faster-whisper>=1.0.3
+curl_cffi>=0.7

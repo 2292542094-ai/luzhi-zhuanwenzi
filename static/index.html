@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f7f5ec">
+<title>录屏转文字</title>
+<style>
+  :root{
+    --bg:radial-gradient(120% 80% at 14% 4%,#fdf3d8 0%,rgba(253,243,216,0) 55%),
+          radial-gradient(120% 90% at 88% 92%,#d8e9fa 0%,rgba(216,233,250,0) 60%),
+          linear-gradient(180deg,#fdfaf1,#e9f2fb);
+    --card:#fff; --ink:#182633; --muted:#5a7893;
+    --line:#d3e2ef; --accent:#2a6ea8; --accent-soft:#e6f1fb; --ok:#3aa675;
+    --sun:#e9b949; --sun-soft:#fdf3d8;
+    --radius:16px;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0;background:var(--bg);background-attachment:fixed;color:var(--ink);
+    font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+  body{padding-bottom:32px}
+  header{padding:20px 18px 10px;display:flex;align-items:baseline;gap:10px}
+  header h1{font-size:19px;margin:0;letter-spacing:.5px;color:#132433}
+  header span{font-size:12px;color:var(--muted)}
+  .wrap{max-width:920px;margin:0 auto;padding:0 14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+    padding:16px;margin-bottom:14px;box-shadow:0 2px 10px rgba(42,110,168,.07)}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .row.wrap2{flex-wrap:wrap}
+  .row > input[type=text]{flex:1 1 220px;min-width:0;width:auto}
+  .row > button{flex:0 0 auto}
+  input[type=text],select{font:inherit;color:inherit;background:#fff;border:1px solid var(--line);
+    border-radius:12px;padding:11px 13px;width:100%;outline:none}
+  input[type=text]:focus,select:focus{border-color:var(--accent)}
+  button{font:inherit;border:none;border-radius:12px;padding:11px 16px;background:#eef4fa;
+    color:var(--ink);cursor:pointer;transition:.15s;white-space:nowrap}
+  button:active{transform:scale(.98)}
+  button.primary{background:var(--accent);color:#fff;font-weight:600}
+  button.ghost{background:var(--accent-soft);color:var(--accent)}
+  button.sun{background:linear-gradient(180deg,#f4cc61,var(--sun));color:#3d2e05;font-weight:600;
+    box-shadow:0 2px 6px rgba(233,185,73,.35)}
+  button.sun:disabled{opacity:.55;box-shadow:none}
+  button.small{padding:6px 11px;font-size:13px;border-radius:10px}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  .muted{color:var(--muted);font-size:13px}
+  .hint{font-size:12.5px;color:var(--muted);margin-top:8px;line-height:1.5}
+  .label{font-size:12.5px;color:var(--muted);margin-bottom:6px}
+  video,audio{width:100%;border-radius:12px;background:#000;max-height:46vh}
+  audio{background:#f6fafe}
+  .bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;margin-top:10px}
+  .bar > i{display:block;height:100%;width:0;background:var(--accent);transition:width .4s}
+  .chip{display:inline-flex;align-items:center;gap:6px;background:var(--accent-soft);
+    color:var(--accent);border-radius:99px;padding:6px 12px;font-size:13px}
+  .list{margin-top:6px}
+  .cue{display:flex;gap:10px;align-items:flex-start;padding:10px 6px;border-bottom:1px dashed var(--line)}
+  .cue:last-child{border-bottom:none}
+  .ts{font-variant-numeric:tabular-nums;font-size:12.5px;color:var(--accent);background:var(--accent-soft);
+    border-radius:8px;padding:3px 7px;flex:none;margin-top:2px;cursor:pointer}
+  .cue .txt{flex:1;word-break:break-word}
+  .cue .ops{display:flex;gap:6px;flex:none}
+  .jobs .job{display:flex;justify-content:space-between;gap:10px;align-items:center;
+    padding:10px 4px;border-bottom:1px solid var(--line);cursor:pointer}
+  .jobs .job:last-child{border-bottom:none}
+  .jobs .job .t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}
+  .jobs .job .d{font-size:12px;color:var(--muted);flex:none}
+  .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(20px);
+    background:#17293a;color:#fff;padding:11px 18px;border-radius:99px;font-size:13.5px;
+    opacity:0;pointer-events:none;transition:.25s;z-index:60;max-width:88vw;text-align:center}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .modal{position:fixed;inset:0;background:rgba(253,250,241,.95);display:flex;
+    align-items:center;justify-content:center;padding:24px;z-index:80}
+  .modal .box{background:#fff;border-radius:20px;padding:22px;max-width:340px;width:100%;
+    border:1px solid var(--line);box-shadow:0 10px 40px rgba(42,110,168,.16)}
+  .hidden{display:none!important}
+  .tag{font-size:12px;color:var(--ok);background:#eaf7f1;border-radius:8px;padding:2px 8px}
+  @media (max-width:640px){
+    header h1{font-size:17px}
+    .cue .ops{flex-direction:column}
+    .seg{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>录屏转文字</h1>
+  <span>贴链接 · 出字幕 · 点一句切片段 · 导 Word</span>
+</header>
+
+<div class="wrap">
+
+  <!-- 新建任务 -->
+  <div class="card" id="cardNew">
+    <div class="row">
+      <input type="text" id="url" placeholder="粘贴视频/录屏链接（B站、夸克、百度、直链 mp4）" autocomplete="off">
+      <button class="primary" id="btnUrl">识别</button>
+    </div>
+    <div class="hint">
+      懒得找链接也可以：<button class="small ghost" id="btnPick">上传本地文件</button>
+      <input type="file" id="file" accept="video/*,audio/*" class="hidden">
+    </div>
+    <div class="hint">
+      夸克 / 百度网盘的分享链接要先贴一次登录态：<button class="small ghost" id="btnNetdisk">网盘登录</button>
+    </div>
+    <div class="hint">
+      也可以直接用「上传本地文件」：手机录的屏、相册里的视频都行。
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button class="small ghost" id="btnBatchToggle">批量：一次贴一堆 B 站链接</button>
+    </div>
+    <div id="batchBox" class="hidden" style="margin-top:10px">
+      <textarea id="batchUrls" rows="5" placeholder="一行一条链接，比如整个合集/多P/收藏夹一次贴进来
+https://www.bilibili.com/video/BV...
+https://www.bilibili.com/video/BV..." style="width:100%;box-sizing:border-box"></textarea>
+      <div class="row" style="margin-top:8px;gap:8px">
+        <button class="sun" id="btnBatch" style="flex:1">全部识别</button>
+        <span class="hint" id="batchHint" style="align-self:center"></span>
+      </div>
+    </div>
+    <div class="hint" id="newHint"></div>
+  </div>
+
+  <!-- 当前任务 -->
+  <div id="jobBox" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div style="flex:1;overflow:hidden">
+          <div id="jobTitle" style="font-weight:600;font-size:15px;overflow:hidden;
+            text-overflow:ellipsis;white-space:nowrap"></div>
+          <div class="muted" id="jobMeta"></div>
+        </div>
+        <button class="small" id="btnClose">收起</button>
+      </div>
+      <div id="playerWrap" style="margin-top:12px"></div>
+
+      <div class="label" style="margin-top:14px">只转某一段（长录屏先挑一段试）</div>
+      <div class="row wrap2" style="gap:8px">
+        <div style="flex:1;min-width:120px">
+          <input type="text" id="tStart" placeholder="起点 00:00:00">
+        </div>
+        <div style="flex:1;min-width:120px">
+          <input type="text" id="tEnd" placeholder="终点 留空=到结尾">
+        </div>
+        <button class="small" id="btnNow">用当前位置</button>
+      </div>
+      <div class="row wrap2" style="gap:6px;margin-top:8px">
+        <button class="small" data-min="1">转 1 分钟</button>
+        <button class="small" data-min="3">3 分钟</button>
+        <button class="small" data-min="5">5 分钟</button>
+        <button class="small" data-min="10">10 分钟</button>
+        <button class="small" data-min="0">整片</button>
+      </div>
+
+      <div class="row" style="margin-top:12px;gap:8px">
+        <select id="lang" style="flex:1">
+          <option value="zh">中文</option>
+          <option value="en">English</option>
+          <option value="ja">日本語</option>
+          <option value="">自动判断</option>
+        </select>
+        <button class="primary" id="btnGo">开始识别</button>
+      </div>
+      <div class="bar"><i id="prog"></i></div>
+      <div class="hint" id="jobMsg"></div>
+    </div>
+
+    <div class="card hidden" id="resultCard">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <div style="font-weight:600">字幕时间轴 <span class="muted" id="cueCount"></span></div>
+        <div class="row" style="gap:6px">
+          <button class="small ghost" id="btnDocx">导 Word</button>
+          <button class="small" id="btnSrt">SRT</button>
+          <button class="small" id="btnTxt">TXT</button>
+        </div>
+      </div>
+      <div class="hint">点时间戳跳到那一段 · 每行右边可以只切这一句</div>
+      <div class="list" id="cues"></div>
+    </div>
+  </div>
+
+  <!-- 历史 -->
+  <div class="card">
+    <div style="font-weight:600;margin-bottom:6px">历史记录</div>
+    <div class="jobs" id="jobs"><div class="muted">还没有任务</div></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<div class="modal hidden" id="netdisk">
+  <div class="box" style="max-width:520px;width:92vw">
+    <div style="font-weight:600;margin-bottom:6px">网盘登录态</div>
+    <div class="muted" style="margin-bottom:10px;line-height:1.6">
+      夸克 / 百度都要求登录才给下载。做法：在<b>电脑浏览器</b>登录网盘 → F12 → Network →
+      点任意一个请求 → 右键 Copy → Copy request headers → 把 <b>Cookie:</b> 后面那一长串
+      粘到这里。只存在这台服务器上，页面里永远只显示尾号。
+    </div>
+    <div id="ndList"></div>
+    <div class="hint" id="ndHint"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="small ghost" id="btnNdClose" style="flex:1">关掉</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="login">
+  <div class="box">
+    <div style="font-weight:600;margin-bottom:6px">需要密码</div>
+    <div class="muted" style="margin-bottom:12px">这个工具只给自己和朋友用</div>
+    <input type="text" id="pwd" placeholder="输入密码" style="margin-bottom:10px">
+    <button class="primary" id="btnLogin" style="width:100%">进去</button>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let cur = null, timer = null, loginNeeded = false;
+
+function toast(msg){
+  const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(()=>t.classList.remove('show'), 2200);
+}
+function fmt(sec){
+  sec = Math.max(0, Math.round(sec||0));
+  const h = Math.floor(sec/3600), m = Math.floor(sec%3600/60), s = sec%60;
+  const p = n => String(n).padStart(2,'0');
+  return h ? `${p(h)}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
+}
+function parseT(str){
+  str = (str||'').trim(); if(!str) return null;
+  if(/^\d+(\.\d+)?$/.test(str)) return parseFloat(str);
+  const parts = str.split(':').map(Number);
+  if(parts.some(isNaN)) return null;
+  return parts.reduce((a,b)=>a*60+b,0);
+}
+async function api(path, opts={}){
+  const res = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
+  if(res.status === 401){ showLogin(); throw new Error('需要密码'); }
+  if(!res.ok){
+    let msg = res.statusText;
+    try{ const j = await res.json(); msg = j.detail || msg; }catch(e){}
+    throw new Error(msg);
+  }
+  return res.headers.get('content-type')?.includes('json') ? res.json() : res;
+}
+function showLogin(){ loginNeeded = true; $('login').classList.remove('hidden'); }
+
+// ---------- 新建 ----------
+$('btnUrl').onclick = async () => {
+  const url = $('url').value.trim();
+  if(!url) return toast('先贴个链接');
+  $('btnUrl').disabled = true;
+  try{
+    const job = await api('api/jobs/url', {method:'POST', body: JSON.stringify({url})});
+    $('url').value = ''; openJob(job.id);
+  }catch(e){ toast(e.message); }
+  finally{ $('btnUrl').disabled = false; }
+};
+$('btnBatchToggle').onclick = () => $('batchBox').classList.toggle('hidden');
+$('btnBatch').onclick = async () => {
+  const urls = $('batchUrls').value.trim();
+  if(!urls) return toast('先贴链接');
+  $('btnBatch').disabled = true; $('batchHint').textContent = '开始排队…';
+  try{
+    const r = await api('api/jobs/batch', {method:'POST', body: JSON.stringify({urls})});
+    $('batchHint').textContent = `已排 ${r.count} 条，自动下载+转写+入库，可以关页面`;
+    $('batchUrls').value = '';
+    loadJobs();
+  }catch(e){ $('batchHint').textContent = ''; toast(e.message); }
+  finally{ $('btnBatch').disabled = false; }
+};
+$('btnPick').onclick = () => $('file').click();
+$('file').onchange = async () => {
+  const f = $('file').files[0]; if(!f) return;
+  const fd = new FormData(); fd.append('file', f);
+  $('newHint').textContent = '上传中…大文件要等一会儿';
+  try{
+    const res = await fetch('api/jobs/file', {method:'POST', body: fd});
+    if(res.status === 401) return showLogin();
+    if(!res.ok) throw new Error((await res.json()).detail || '上传失败');
+    const job = await res.json();
+    $('newHint').textContent = '';
+    openJob(job.id);
+  }catch(e){ $('newHint').textContent = ''; toast(e.message); }
+  finally{ $('file').value = ''; }
+};
+
+// ---------- 网盘登录态 ----------
+async function loadNetdisk(){
+  const d = await api('api/netdisk');
+  renderNetdisk(d.items);
+}
+function renderNetdisk(items){
+  $('ndList').innerHTML = items.map(it => `
+    <div style="margin-bottom:12px">
+      <div style="font-size:13px;margin-bottom:4px">${it.name}
+        <span class="muted">${it.state || '还没设置'}</span></div>
+      <textarea data-kind="${it.kind}" rows="3"
+        placeholder="粘贴 ${it.name} 的 Cookie（Cookie: 后面那一长串）"
+        style="width:100%;box-sizing:border-box;font-size:12px;padding:8px;
+               border:1px solid #eee;border-radius:10px;resize:vertical"></textarea>
+      <div class="row" style="gap:8px;margin-top:6px">
+        <button class="small" data-save="${it.kind}">保存</button>
+        <button class="small ghost" data-test="${it.kind}">测一下</button>
+      </div>
+    </div>`).join('');
+  $('ndList').querySelectorAll('[data-save]').forEach(b =>
+    b.onclick = () => saveNetdisk(b.dataset.save));
+  $('ndList').querySelectorAll('[data-test]').forEach(b =>
+    b.onclick = () => testNetdisk(b.dataset.test));
+}
+async function saveNetdisk(kind){
+  const ta = document.querySelector('#ndList textarea[data-kind="'+kind+'"]');
+  const body = {}; body[kind] = (ta && ta.value || '').trim();
+  try{
+    const d = await api('api/netdisk', {method:'POST', body: JSON.stringify(body)});
+    renderNetdisk(d.items); $('ndHint').textContent = '存好了';
+  }catch(e){ $('ndHint').textContent = e.message; }
+}
+async function testNetdisk(kind){
+  $('ndHint').textContent = '测一下…';
+  try{
+    const r = await api('api/netdisk/test', {method:'POST', body: JSON.stringify({kind})});
+    $('ndHint').textContent = r.ok ? '登录态有效' : ('不行：' + r.detail);
+  }catch(e){ $('ndHint').textContent = e.message; }
+}
+$('btnNetdisk').onclick = async () => {
+  $('netdisk').classList.remove('hidden');
+  $('ndHint').textContent = '';
+  try{ await loadNetdisk(); }catch(e){ $('ndHint').textContent = e.message; }
+};
+$('btnNdClose').onclick = () => $('netdisk').classList.add('hidden');
+
+// ---------- 任务 ----------
+async function openJob(id){
+  const job = await api('api/jobs/' + id);
+  cur = job;
+  if(job.status === 'ready' || job.status === 'done' || job.status === 'failed'){
+    const list = await api('api/jobs?limit=30');
+    window.__jobs = list.jobs;
+  }
+  renderJob(job);
+  startPoll(id);
+}
+function startPoll(id){
+  clearInterval(timer);
+  timer = setInterval(async () => {
+    try{
+      const job = await api('api/jobs/' + id);
+      if(!cur || cur.id !== job.id) return;
+      cur = job; renderJob(job);
+      if(['ready','done','failed'].includes(job.status) && !job._pollStop){
+        if(job.status !== 'ready'){ /* 停轮询 */ }
+      }
+      if(['ready','done','failed'].includes(job.status)) clearInterval(timer);
+    }catch(e){ clearInterval(timer); }
+  }, 1500);
+}
+function renderJob(job){
+  $('jobBox').classList.remove('hidden');
+  $('jobTitle').textContent = job.title || job.source || '任务';
+  $('jobMeta').textContent = job.duration ? ('时长 ' + fmt(job.duration)) : '';
+  $('jobMsg').textContent = job.message || '';
+  $('prog').style.width = Math.round((job.progress||0)*100) + '%';
+
+  const busy = ['queued','downloading','working','transcribing'].includes(job.status);
+  $('btnGo').disabled = busy || !(job.status === 'ready' || job.status === 'done');
+
+  const pw = $('playerWrap');
+  if(job.status === 'downloading' || job.status === 'queued' || job.status === 'working'){
+    if(!pw.querySelector('.bar')) pw.innerHTML = '<div class="muted">正在准备文件…</div>';
+  }else if(job.play || job.media){
+    const src = 'api/jobs/' + job.id + '/media';
+    if(!pw.querySelector('video,audio')){
+      pw.innerHTML = job.has_video === false
+        ? `<audio controls preload="metadata" src="${src}"></audio>`
+        : `<video controls playsinline preload="metadata" src="${src}"></video>`;
+    }
+  }
+  // 结果
+  const cues = job.cues || [];
+  $('resultCard').classList.remove('hidden');
+  if(!cues.length && job.status !== 'done'){
+    $('resultCard').classList.add('hidden');
+  }
+  if(cues.length){
+    $('cueCount').textContent = '共 ' + cues.length + ' 句';
+    $('cues').innerHTML = cues.map((c,i)=>`
+      <div class="cue">
+        <span class="ts" data-i="${i}">${fmt(c.start)}</span>
+        <span class="txt">${escapeHtml(c.text)}</span>
+        <span class="ops">
+          <button class="small" data-jump="${i}">跳</button>
+          <button class="small ghost" data-clip="${i}">切这段</button>
+        </span>
+      </div>`).join('');
+  }
+}
+function escapeHtml(s){ return (s||'').replace(/[&<>"]/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m])); }
+
+// ---------- 播放器 / 区间 ----------
+function player(){ return $('playerWrap').querySelector('video,audio'); }
+$('btnNow').onclick = () => {
+  const p = player(); if(!p) return toast('还没有能播的媒体');
+  $('tStart').value = fmt(p.currentTime);
+};
+document.querySelectorAll('[data-min]').forEach(b => {
+  b.onclick = () => {
+    const p = player(); const start = p ? Math.floor(p.currentTime) : 0;
+    const mins = parseInt(b.dataset.min, 10);
+    $('tStart').value = fmt(start);
+    $('tEnd').value = mins > 0 ? fmt(start + mins*60) : '';
+  };
+});
+$('cues').onclick = e => {
+  const jump = e.target.closest('[data-jump]');
+  const clip = e.target.closest('[data-clip]');
+  const ts = e.target.closest('.ts');
+  if(jump || ts){
+    const i = parseInt((jump||ts).dataset.i || (jump||ts).dataset.jump, 10);
+    const c = cur.cues[i]; const p = player();
+    if(p){ p.currentTime = c.start; p.play?.().catch(()=>{}); }
+  }
+  if(clip){
+    const i = parseInt(clip.dataset.clip, 10);
+    clipSegment(cur.cues[i]);
+  }
+};
+async function clipSegment(c){
+  if(!c) return;
+  toast('切片中，稍等…');
+  try{
+    const r = await api(`api/jobs/${cur.id}/clip`, {method:'POST',
+      body: JSON.stringify({start: Math.max(0, c.start - 0.4), end: c.end + 0.6})});
+    toast('切好了，开始下载');
+    const a = document.createElement('a');
+    a.href = r.url; a.download = r.name; document.body.appendChild(a); a.click(); a.remove();
+  }catch(e){ toast(e.message); }
+}
+
+// ---------- 识别 / 导出 ----------
+$('btnGo').onclick = async () => {
+  const start = parseT($('tStart').value) ?? 0;
+  const end = parseT($('tEnd').value) ?? '';
+  $('btnGo').disabled = true;
+  try{
+    await api(`api/jobs/${cur.id}/transcribe`, {method:'POST',
+      body: JSON.stringify({start, end, language: $('lang').value})});
+    startPoll(cur.id);
+  }catch(e){ toast(e.message); $('btnGo').disabled = false; }
+};
+function download(fmt){
+  if(!cur) return;
+  window.location.href = `api/jobs/${cur.id}/export?fmt=${fmt}`;
+}
+$('btnDocx').onclick = () => download('docx');
+$('btnSrt').onclick = () => download('srt');
+$('btnTxt').onclick = () => download('txt');
+$('btnClose').onclick = () => { $('jobBox').classList.add('hidden'); clearInterval(timer); };
+
+// ---------- 历史 ----------
+async function loadJobs(){
+  try{
+    const {jobs} = await api('api/jobs?limit=30');
+    if(!jobs.length){ $('jobs').innerHTML = '<div class="muted">还没有任务</div>'; return; }
+    $('jobs').innerHTML = jobs.map(j => `
+      <div class="job" data-id="${j.id}">
+        <span class="t">${escapeHtml(j.title || j.source)}</span>
+        <span class="d">${j.cue_count ? j.cue_count + ' 句' : (j.status === 'failed' ? '失败' : '进行中')}</span>
+      </div>`).join('');
+  }catch(e){ /* 忽略 */ }
+}
+$('jobs').onclick = e => {
+  const row = e.target.closest('.job'); if(row) openJob(row.dataset.id);
+};
+
+// ---------- 登录 ----------
+$('btnLogin').onclick = async () => {
+  try{
+    await api('api/login', {method:'POST', body: JSON.stringify({password: $('pwd').value})});
+    $('login').classList.add('hidden'); loginNeeded = false;
+    loadJobs();
+  }catch(e){ toast(e.message); }
+};
+
+loadJobs();
+api('api/me').then(m => { if(!m.ok) showLogin(); }).catch(()=>{});
+</script>
+</body>
+</html>

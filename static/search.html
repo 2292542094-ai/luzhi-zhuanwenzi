@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f7f5ec">
+<title>录屏搜索</title>
+<style>
+  :root{
+    --bg:radial-gradient(120% 80% at 14% 4%,#fdf3d8 0%,rgba(253,243,216,0) 55%),
+          radial-gradient(120% 90% at 88% 92%,#d8e9fa 0%,rgba(216,233,250,0) 60%),
+          linear-gradient(180deg,#fdfaf1,#e9f2fb);
+    --card:#fff; --ink:#182633; --muted:#5a7893;
+    --line:#d3e2ef; --accent:#2a6ea8; --accent-soft:#e6f1fb; --mark:#fdf3d8;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);
+    font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+  body{padding-bottom:40px}
+  header{padding:18px 16px 8px;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+  header h1{font-size:19px;margin:0}
+  header a{font-size:13px;color:var(--accent);text-decoration:none}
+  .wrap{max-width:860px;margin:0 auto;padding:0 14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;
+    padding:14px;margin-bottom:12px;box-shadow:0 2px 10px rgba(42,110,168,.07)}
+  .row{display:flex;gap:9px;align-items:center}
+  input[type=search]{font:inherit;color:inherit;background:#fff;border:1px solid var(--line);
+    border-radius:12px;padding:12px 14px;width:100%;outline:none;-webkit-appearance:none}
+  input[type=search]:focus{border-color:var(--accent)}
+  button{font:inherit;border:none;border-radius:12px;padding:11px 16px;background:#eef4fa;
+    color:var(--ink);cursor:pointer;white-space:nowrap}
+  button.primary{background:var(--accent);color:#fff;font-weight:600}
+  button.small{padding:6px 10px;font-size:12.5px;border-radius:10px;background:var(--accent-soft);color:var(--accent)}
+  button:active{transform:scale(.98)}
+  .muted{color:var(--muted);font-size:12.5px}
+  .hit-title{font-size:14px;font-weight:600;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+  .ts{font-variant-numeric:tabular-nums;background:var(--accent-soft);color:var(--accent);
+    border-radius:8px;padding:1px 7px;font-size:12.5px;font-weight:600}
+  .line{margin-top:6px}
+  .line.prev,.line.next{color:var(--muted);font-size:13.5px}
+  .line.main{font-size:15.5px}
+  mark{background:var(--mark);color:inherit;padding:0 2px;border-radius:3px}
+  .hit-actions{margin-top:8px;display:flex;gap:8px;flex-wrap:wrap}
+  .stats{font-size:12.5px;color:var(--muted);margin:2px 0 12px}
+  .empty{text-align:center;color:var(--muted);padding:26px 10px;font-size:14px;line-height:1.8}
+  .hidden{display:none}
+  .float-tip{position:fixed;left:50%;transform:translateX(-50%);bottom:18px;background:#17293a;
+    color:#fff;padding:9px 16px;border-radius:999px;font-size:13px;opacity:0;transition:.25s;pointer-events:none}
+  .float-tip.show{opacity:.92}
+</style>
+</head>
+<body>
+<header class="wrap">
+  <h1>录屏搜索</h1>
+  <a href="/">← 回到转写</a>
+</header>
+
+<div class="wrap">
+  <div class="card" id="loginCard" style="display:none">
+    <div class="row"><input type="password" id="pwd" placeholder="输入访问密码"><button class="primary" id="loginBtn">进去</button></div>
+    <div class="muted" style="margin-top:8px">密码和转写页面是同一个</div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <input type="search" id="q" placeholder="搜台词、关键词、人名…（几个字都行）" enterkeyhint="search">
+      <button class="primary" id="btn">搜</button>
+    </div>
+    <div class="stats" id="stats"></div>
+  </div>
+
+  <div id="list"></div>
+</div>
+<div class="float-tip" id="tip"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+let tipTimer;
+function tip(msg){
+  const t = $('#tip'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(tipTimer); tipTimer = setTimeout(()=>t.classList.remove('show'), 2200);
+}
+function fmt(sec){
+  sec = Math.max(0, Math.floor(sec||0));
+  const h = Math.floor(sec/3600), m = Math.floor(sec%3600/60), s = sec%60;
+  const p = n => String(n).padStart(2,'0');
+  return h ? `${h}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
+}
+function esc(s){ return (s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function hl(text, q){
+  if(!q) return esc(text);
+  const i = text.toLowerCase().indexOf(q.toLowerCase());
+  if(i < 0) return esc(text);
+  return esc(text.slice(0,i)) + '<mark>' + esc(text.slice(i, i+q.length)) + '</mark>' + esc(text.slice(i+q.length));
+}
+function biliLink(source, sec){
+  const m = /bilibili\.com\/video\/(BV[\w]+|av\d+)/i.exec(source||'');
+  return m ? `https://www.bilibili.com/video/${m[1]}/?t=${Math.floor(sec)}` : '';
+}
+
+async function api(path, opts){
+  const r = await fetch(path, Object.assign({credentials:'same-origin'}, opts||{}));
+  if(r.status === 401){ $('#loginCard').style.display=''; throw new Error('需要密码'); }
+  if(!r.ok) throw new Error((await r.text()).slice(0,120));
+  return r.json();
+}
+
+async function loadStats(){
+  try{
+    const d = await api('/api/library');
+    const s = d.stats;
+    $('#stats').textContent = `库里有 ${s.docs} 份录屏 · ${s.cues.toLocaleString()} 句 · 共 ${(s.seconds/3600).toFixed(1)} 小时`;
+  }catch(e){ /* 未登录时不打扰 */ }
+}
+
+async function search(){
+  const q = $('#q').value.trim();
+  if(!q) return;
+  const box = $('#list');
+  box.innerHTML = '<div class="empty">搜…</div>';
+  try{
+    const d = await api('/api/library/search?q=' + encodeURIComponent(q) + '&limit=200');
+    const s = d.stats;
+    $('#stats').textContent = `库里 ${s.docs} 份 · ${s.cues.toLocaleString()} 句 · 共 ${(s.seconds/3600).toFixed(1)} 小时`;
+    if(!d.hits.length){
+      box.innerHTML = '<div class="empty">没搜到。<br>换个词试试，或者先把录屏转写完（批量：python batch.py urls.txt）</div>';
+      return;
+    }
+    box.innerHTML = `<div class="stats">命中 ${d.hits.length} 句</div>` + d.hits.map(h => {
+      const link = biliLink(h.source, h.start);
+      return `<div class="card">
+        <div class="hit-title">
+          <span>${esc(h.title)}</span>
+          <span class="ts">${fmt(h.start)}</span>
+        </div>
+        ${h.before ? `<div class="line prev">${esc(h.before)}</div>` : ''}
+        <div class="line main">${hl(h.text, q)}</div>
+        ${h.after ? `<div class="line next">${esc(h.after)}</div>` : ''}
+        <div class="hit-actions">
+          ${link ? `<a href="${link}" target="_blank" rel="noreferrer"><button class="small">去 B 站这一秒</button></a>` : ''}
+          <a href="/api/library/${h.doc_id}/export?fmt=docx"><button class="small">导这份 Word</button></a>
+          <a href="/api/library/${h.doc_id}/export?fmt=srt"><button class="small">SRT</button></a>
+          <a href="/api/library/${h.doc_id}/export?fmt=txt"><button class="small">TXT</button></a>
+        </div>
+      </div>`;
+    }).join('');
+  }catch(e){
+    box.innerHTML = `<div class="empty">出错了：${esc(e.message)}</div>`;
+  }
+}
+
+$('#btn').onclick = search;
+$('#q').addEventListener('keydown', e => { if(e.key === 'Enter') search(); });
+$('#loginBtn').onclick = async () => {
+  const r = await fetch('/api/login', {method:'POST', credentials:'same-origin',
+    headers:{'Content-Type':'application/json'}, body: JSON.stringify({password: $('#pwd').value})});
+  if(r.ok){ $('#loginCard').style.display='none'; tip('进来了'); loadStats(); }
+  else tip('密码不对');
+};
+loadStats();
+</script>
+</body>
+</html>
