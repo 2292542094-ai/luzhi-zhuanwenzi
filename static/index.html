@@ -369,7 +369,9 @@ function renderJob(job){
   $('prog').style.width = Math.round((job.progress||0)*100) + '%';
 
   const busy = ['queued','downloading','working','transcribing'].includes(job.status);
-  $('btnGo').disabled = busy || !(job.status === 'ready' || job.status === 'done');
+  // 停掉或失败之后必须还能重新点「开始识别」，不然停一次就废了
+  const canStart = ['ready','done','failed','cancelled'].includes(job.status);
+  $('btnGo').disabled = busy || !canStart;
   const sb = $('btnStop');
   sb.disabled = !busy;
   sb.style.display = '';

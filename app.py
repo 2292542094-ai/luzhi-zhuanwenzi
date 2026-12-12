@@ -183,7 +183,7 @@ def _mark_cancelled(jid: str, message: str = "已停止（这段没转完，重�
     job = store.load(jid) or {}
     if job.get("status") == "cancelled":
         return
-    store.update(jid, status="cancelled", message=message)
+    store.update(jid, status="cancelled", message=message, progress=0.0)
 
 
 def worker_loop():
