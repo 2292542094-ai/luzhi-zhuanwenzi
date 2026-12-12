@@ -119,6 +119,32 @@ async def api_netdisk_test(payload: dict):
 
 Q: queue.Queue = queue.Queue()
 
+# 每个任务一个「停止」旗子。点了停止就把旗子立起来，跑着的循环看到就自己收手。
+STOP: dict[str, threading.Event] = {}
+# 被「停止」甩掉的识别线程还有几个没死透（GPU 还被它占着），下一个任务先等等它
+ORPHANS = 0
+
+
+class Stopped(Exception):
+    """用户点了停止。不当成错误处理，任务状态记 cancelled。"""
+
+
+def stop_event(jid: str) -> threading.Event:
+    ev = STOP.get(jid)
+    if ev is None:
+        ev = threading.Event()
+        STOP[jid] = ev
+    return ev
+
+
+def check_stop(jid: str) -> None:
+    if stop_event(jid).is_set():
+        raise Stopped(jid)
+
+
+def _clear_stop(jid: str) -> None:
+    STOP.pop(jid, None)
+
 
 def enqueue(kind: str, jid: str, **kw) -> None:
     Q.put({"kind": kind, "jid": jid, **kw})
@@ -157,6 +183,11 @@ def worker_loop():
         task = Q.get()
         jid = task["jid"]
         try:
+            if stop_event(jid).is_set():          # 排队期间就被停了
+                store.update(jid, status="cancelled", message="已停止")
+                continue
+            while ORPHANS:                        # 等被停掉的那个识别线程真正退出
+                time.sleep(1)
             if task["kind"] == "download":
                 do_download(jid, task["url"])
             elif task["kind"] == "transcribe":
@@ -164,9 +195,12 @@ def worker_loop():
                               task.get("language") or "zh")
             elif task["kind"] == "batch":
                 do_batch(task.get("pairs") or [], task.get("language") or "zh")
+        except Stopped:
+            store.update(jid, status="cancelled", message="已停止（这段没转完）")
         except Exception as e:                       # noqa: BLE001
             store.update(jid, status="failed", message=f"{type(e).__name__}: {e}"[:500])
         finally:
+            _clear_stop(jid)
             Q.task_done()
 
 
@@ -181,6 +215,7 @@ def do_download(jid: str, url: str) -> None:
 
     def prog(got: int, total: int | None):
         def apply():
+            check_stop(jid)                    # 下载也能停
             if total:
                 pct = min(0.99, got / total)
                 store.update(jid, progress=pct,
@@ -251,6 +286,7 @@ def shift_cues(cues: list[dict], offset: float) -> list[dict]:
 
 
 def do_transcribe(jid: str, start, end, language: str) -> None:
+    global ORPHANS
     job = store.load(jid)
     if not job:
         return
@@ -270,11 +306,46 @@ def do_transcribe(jid: str, start, end, language: str) -> None:
 
     def prog(p: float):
         def apply():
+            check_stop(jid)                    # 点了停止就抛出去，别等转完
             store.update(jid, progress=round(p, 3),
                          message=f"识别中 {p * 100:.0f}%（约 {seg_dur / 60:.1f} 分钟音频）")
         last(apply)()
 
-    cues = shift_cues(eng.transcribe(wav, language, on_progress=prog), start)
+    # 单开一个线程跑识别，主流程盯着「停止」旗子：
+    # 就算卡死不吐进度，也能马上把界面放出来，不用等它自己结束。
+    box: dict = {}
+
+    def _run():
+        try:
+            box["cues"] = eng.transcribe(wav, language, on_progress=prog)
+        except Stopped as e:
+            box["err"] = e
+        except Exception as e:                 # noqa: BLE001
+            box["err"] = e
+        finally:
+            if box.get("abandoned"):
+                global ORPHANS
+                ORPHANS = max(0, ORPHANS - 1)
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    while th.is_alive():
+        th.join(0.5)
+        if stop_event(jid).is_set():
+            box["abandoned"] = True
+            ORPHANS += 1                       # 这个线程还在收尾，等它自己死
+            try:
+                wav.unlink()
+            except OSError:
+                pass
+            store.update(jid, status="cancelled", message="已停止（这段没转完，重新转即可）")
+            return
+    if isinstance(box.get("err"), Stopped):
+        store.update(jid, status="cancelled", message="已停止（这段没转完，重新转即可）")
+        return
+    if box.get("err"):
+        raise box["err"]
+    cues = shift_cues(box.get("cues") or [], start)
     try:
         wav.unlink()
     except OSError:
@@ -385,6 +456,19 @@ def trim(job: dict) -> dict:
 async def api_job_delete(jid: str):
     store.delete(jid)
     return {"ok": True}
+
+
+@app.post("/api/jobs/{jid}/cancel", dependencies=[Depends(require_auth)])
+async def api_cancel(jid: str):
+    """停止：正在转的、正在下的、还在排队的，都能停。"""
+    job = store.load(jid)
+    if not job:
+        raise HTTPException(status_code=404, detail="没有这个任务")
+    if job.get("status") in ("done", "failed", "cancelled", "ready"):
+        return {"ok": True, "job": trim(job)}
+    stop_event(jid).set()
+    store.update(jid, message="正在停止…")
+    return {"ok": True, "job": trim(job)}
 
 
 @app.post("/api/jobs/{jid}/transcribe", dependencies=[Depends(require_auth)])

@@ -159,6 +159,7 @@ https://www.bilibili.com/video/BV..." style="width:100%;box-sizing:border-box"><
           <option value="">自动判断</option>
         </select>
         <button class="primary" id="btnGo">开始识别</button>
+        <button class="small" id="btnStop" style="display:none">停止</button>
       </div>
       <div class="bar"><i id="prog"></i></div>
       <div class="hint" id="jobMsg"></div>
@@ -352,7 +353,7 @@ function startPoll(id){
       if(['ready','done','failed'].includes(job.status) && !job._pollStop){
         if(job.status !== 'ready'){ /* 停轮询 */ }
       }
-      if(['ready','done','failed'].includes(job.status)) clearInterval(timer);
+      if(['ready','done','failed','cancelled'].includes(job.status)) clearInterval(timer);
     }catch(e){ clearInterval(timer); }
   }, 1500);
 }
@@ -365,6 +366,7 @@ function renderJob(job){
 
   const busy = ['queued','downloading','working','transcribing'].includes(job.status);
   $('btnGo').disabled = busy || !(job.status === 'ready' || job.status === 'done');
+  $('btnStop').style.display = busy ? '' : 'none';
 
   const pw = $('playerWrap');
   if(job.status === 'downloading' || job.status === 'queued' || job.status === 'working'){
@@ -449,6 +451,18 @@ $('btnGo').onclick = async () => {
     startPoll(cur.id);
   }catch(e){ toast(e.message); $('btnGo').disabled = false; }
 };
+$('btnStop').onclick = async () => {
+  if(!cur) return;
+  $('btnStop').disabled = true;
+  $('btnStop').textContent = '停止中…';
+  try{
+    await api(`api/jobs/${cur.id}/cancel`, {method:'POST'});
+    startPoll(cur.id);                 // 继续轮询，等服务端把状态改成「已停止」
+  }catch(e){ toast(e.message); }
+  finally{
+    setTimeout(()=>{ $('btnStop').disabled = false; $('btnStop').textContent = '停止'; }, 1500);
+  }
+};
 function download(fmt){
   if(!cur) return;
   window.location.href = `api/jobs/${cur.id}/export?fmt=${fmt}`;
@@ -466,7 +480,7 @@ async function loadJobs(){
     $('jobs').innerHTML = jobs.map(j => `
       <div class="job" data-id="${j.id}">
         <span class="t">${escapeHtml(j.title || j.source)}</span>
-        <span class="d">${j.cue_count ? j.cue_count + ' 句' : (j.status === 'failed' ? '失败' : '进行中')}</span>
+        <span class="d">${j.cue_count ? j.cue_count + ' 句' : (j.status === 'failed' ? '失败' : (j.status === 'cancelled' ? '已停止' : '进行中'))}</span>
       </div>`).join('');
   }catch(e){ /* 忽略 */ }
 }
