@@ -36,7 +36,7 @@ def client():
 class FakeEngine:
     name = "fake"
 
-    def transcribe(self, wav, language="zh", on_progress=None):
+    def transcribe(self, wav, language="zh", on_progress=None, **kw):   # duration= / repair= 等新参数照收
         if on_progress:
             on_progress(0.5)
             on_progress(1.0)

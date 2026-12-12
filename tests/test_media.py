@@ -13,7 +13,7 @@ import media  # noqa: E402
 def _args_for(**kwargs):
     seen = {}
 
-    def fake_run(args, timeout=7200):
+    def fake_run(args, timeout=7200, **kw):   # should_stop=... 也要能吃下
         seen["args"] = args
 
         class P:

@@ -334,7 +334,18 @@ def do_transcribe(jid: str, start, end, language: str) -> None:
 
     def _run():
         try:
-            box["cues"] = eng.transcribe(wav, language, on_progress=prog)
+            box["cues"] = eng.transcribe(wav, language, on_progress=prog,
+                                         duration=seg_dur)
+            # 唱歌/BGM 段常被压成一句（见 engine.SUSPECT 注释），这里把那几段单独重跑拆开
+            n_bad = len(engines.suspects(box["cues"] or []))
+            if n_bad and hasattr(eng, "repair"):
+                store.update(jid, message=f"有 {n_bad} 段像被吞了，逐段重跑")
+
+                def rprog(i, total, cue):
+                    check_stop(jid)
+                    store.update(jid, message=f"修补吞字段 {i}/{total}")
+
+                box["cues"] = eng.repair(box["cues"], wav, language, on_progress=rprog)
         except Stopped as e:
             box["err"] = e
         except Exception as e:                 # noqa: BLE001

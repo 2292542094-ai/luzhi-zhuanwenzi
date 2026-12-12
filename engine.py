@@ -23,6 +23,35 @@ class EngineError(RuntimeError):
     pass
 
 
+# 「吞字」判定：单句很长但字很少。实测唱歌/带 BGM 的段会被压成一句，
+# 例如 3.28 那场出现「大皇冠」一句盖 256.7 秒。这两种阈值分别用于挑重点重跑。
+SUSPECT = (10.0, 6)      # >=10 秒且 <=6 个字，算可疑
+EXTREME = (30.0, 12)     # >=30 秒且 <=12 个字，一定有问题
+
+
+def _nchars(text: str) -> int:
+    return len("".join((text or "").split()))
+
+
+def suspects(cues: list[dict], rule=SUSPECT) -> list[dict]:
+    """挑出「吞字」的句子。"""
+    min_dur, max_chars = rule
+    return [c for c in cues
+            if (c["end"] - c["start"]) >= min_dur and _nchars(c["text"]) <= max_chars]
+
+
+def quality(cues: list[dict], duration: float | None = None) -> dict:
+    """给一组转写结果打分：覆盖到的时长越多、吞字越少越好。"""
+    if not cues:
+        return {"score": 0.0, "coverage": 0.0, "bad": 0}
+    span = float(duration or 0) or max(c["end"] for c in cues) or 1.0
+    covered = sum(max(0.0, c["end"] - c["start"]) for c in cues)
+    coverage = covered / max(span, 0.01)
+    bad = len(suspects(cues))
+    return {"score": round(coverage - 0.05 * bad, 4),
+            "coverage": round(coverage, 3), "bad": bad}
+
+
 def _add_cuda_dlls() -> None:
     """pip 装的 nvidia-cublas/nvidia-cudnn 的 dll 不在 PATH 里，Windows 上要手动加。"""
     try:
@@ -91,7 +120,7 @@ class LocalWhisper:
         """模型已经下载到本机目录就直接读，绕开 huggingface_hub。
 
         好处：不联网、不会因为走不同的缓存布局把 3GB 模型重复下一遍。
-        目录形状：ASR_MODEL_DIR\<模型名>\model.bin
+        目录形状：ASR_MODEL_DIR/模型名/model.bin
         """
         if not self.model_dir:
             return None
@@ -157,16 +186,153 @@ class LocalWhisper:
         return out
 
     def transcribe(self, wav: str | Path, language: str = "zh",
-                   on_progress=None) -> list[dict]:
+                   on_progress=None, duration: float | None = None) -> list[dict]:
+        """多组参数里挑质量最好的一组，而不是「第一组有字就交差」。
+
+        老逻辑只要句数不为 0 就返回，于是 88 秒的开头被幻觉成一句废话也能过关。
+        """
+        best: list[dict] = []
+        best_q: dict | None = None
         for opts in ATTEMPTS:
             kwargs = {"language": language, **opts}
             cues = self._run(wav, on_progress=on_progress, **kwargs)
-            if cues:
+            q = quality(cues, duration)
+            if cues and (best_q is None or q["score"] > best_q["score"]):
+                best, best_q = cues, q
+            # 达标就不必再试：覆盖够了、吞字不多
+            if cues and q["coverage"] >= 0.55 and q["bad"] < 3:
+                break
+        return best
+
+    # ---------- 修补吞字段 ----------
+    def repair(self, cues: list[dict], wav: str | Path | None = None, language: str = "zh",
+               on_progress=None, rounds: int = 2, slicer=None) -> list[dict]:
+        """把被压成一句的段（唱歌、BGM）单独切出来重跑，拆回多句。
+
+        只重跑可疑的那几段，不动其余内容，所以比整片重转便宜得多。
+        slicer(start, end) -> wav 路径：给了就用外部切好的小片段（长录屏别整片抽 wav）。
+        """
+        if not cues or (os.environ.get("ASR_REPAIR") or "1").lower() in ("0", "off", "false", "no"):
+            return cues
+        src, cleanup = ("", None)
+        if slicer is None:
+            if not wav:
                 return cues
-        return []
+            src, cleanup = _ascii_copy(wav)
+        try:
+            model = self._load()
+            for _ in range(max(1, rounds)):
+                todo = suspects(cues, EXTREME) or suspects(cues, SUSPECT)
+                if not todo:
+                    break
+                fixed = 0
+                for i, cue in enumerate(todo):
+                    if on_progress:
+                        on_progress(i + 1, len(todo), cue)
+                    segs = self._clip_seg(model, src, cue, language, slicer)
+                    if not segs:
+                        continue
+                    # 字没变多说明这段本来就没什么内容，别动
+                    if sum(_nchars(s["text"]) for s in segs) <= _nchars(cue["text"]) * 1.5:
+                        continue
+                    cues = _splice(cues, cue, segs)
+                    fixed += 1
+                if not fixed:
+                    break
+        finally:
+            if cleanup:
+                shutil.rmtree(cleanup, ignore_errors=True)
+        return cues
+
+    def _clip_seg(self, model, wav: str, cue: dict, language: str, slicer=None) -> list[dict]:
+        """重跑 cue 覆盖的那一小段；有 slicer 就先切成小文件再跑。"""
+        start, end = float(cue["start"]), float(cue["end"])
+        if end - start < 1.0:
+            return []
+        if slicer is not None:
+            part = slicer(start, end)
+            if not part:
+                return []
+            try:
+                return self._clip_file(model, str(part), start, end, language)
+            finally:
+                try:
+                    Path(part).unlink()
+                except OSError:
+                    pass
+        return self._clip(model, wav, cue, language)
+
+    def _clip_file(self, model, path: str, offset: float, limit: float,
+                   language: str) -> list[dict]:
+        part_src, part_cleanup = _ascii_copy(path)
+        try:
+            segments, _info = model.transcribe(
+                part_src,
+                language=(language or None),
+                beam_size=5,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                temperature=[0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+            )
+            out = []
+            for s in segments:
+                text = (s.text or "").strip()
+                if not text:
+                    continue
+                a, b = float(s.start) + offset, float(s.end) + offset
+                a, b = max(offset, a), min(limit, b)
+                if b > a:
+                    out.append({"start": round(a, 2), "end": round(b, 2), "text": text})
+            return out
+        except Exception:                    # noqa: BLE001  单段失败不影响整体
+            return []
+        finally:
+            if part_cleanup:
+                shutil.rmtree(part_cleanup, ignore_errors=True)
+
+
+    def _clip(self, model, wav: str, cue: dict, language: str) -> list[dict]:
+        """只重跑 cue 覆盖的那一小段。"""
+        start, end = float(cue["start"]), float(cue["end"])
+        if end - start < 1.0:
+            return []
+        kwargs = dict(
+            language=(language or None),
+            beam_size=5,
+            vad_filter=False,
+            condition_on_previous_text=False,
+            temperature=[0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+        )
+        try:
+            segments, _info = model.transcribe(
+                str(wav), clip_timestamps=[start, end], **kwargs)
+        except (TypeError, ValueError):
+            return []
+        out = []
+        for s in segments:
+            text = (s.text or "").strip()
+            if not text:
+                continue
+            a, b = float(s.start), float(s.end)
+            # 有的版本返回相对时间，这里按相对处理
+            if b <= (end - start) + 0.5 and a < start - 0.5:
+                a, b = a + start, b + start
+            a, b = max(start, a), min(end, b)
+            if b > a:
+                out.append({"start": round(a, 2), "end": round(b, 2), "text": text})
+        return out
+
+
+def _splice(cues: list[dict], cue: dict, segs: list[dict]) -> list[dict]:
+    """把一句换成多句，其余保持原样。"""
+    out = [c for c in cues if not (c["start"] == cue["start"] and c["end"] == cue["end"])]
+    out.extend(segs)
+    out.sort(key=lambda c: c["start"])
+    return out
 
 
 class CloudStub:
+
     """云引擎占位：配好了再填。"""
 
     name = "cloud"
