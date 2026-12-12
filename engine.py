@@ -87,12 +87,25 @@ class LocalWhisper:
         self.model_dir = os.environ.get("ASR_MODEL_DIR") or None
         self._model = None
 
+    def _local_dir(self) -> str | None:
+        """模型已经下载到本机目录就直接读，绕开 huggingface_hub。
+
+        好处：不联网、不会因为走不同的缓存布局把 3GB 模型重复下一遍。
+        目录形状：ASR_MODEL_DIR\<模型名>\model.bin
+        """
+        if not self.model_dir:
+            return None
+        d = Path(self.model_dir) / self.model_size
+        return str(d) if (d / "model.bin").is_file() else None
+
     def _load(self):
         try:
             from faster_whisper import WhisperModel
         except ImportError as e:          # noqa: BLE001
             raise EngineError("没装 faster-whisper") from e
         if self._model is None:
+            local = self._local_dir()
+            target = local or self.model_size
             kwargs = dict(
                 device=self.device,
                 download_root=self.model_dir,
@@ -103,7 +116,7 @@ class LocalWhisper:
             else:
                 kwargs["compute_type"] = os.environ.get("ASR_COMPUTE", "int8")
                 kwargs["cpu_threads"] = self.threads
-            self._model = WhisperModel(self.model_size, **kwargs)
+            self._model = WhisperModel(target, **kwargs)
         return self._model
 
     def _run(self, wav: str | Path, language: str | None, vad_filter: bool,
@@ -119,13 +132,16 @@ class LocalWhisper:
     def _run_on(self, model, wav: str, language: str | None, vad_filter: bool,
                 on_progress=None) -> list[dict]:
         extra = {"vad_parameters": {"min_silence_duration_ms": 500}} if vad_filter else {}
+        # 注意：这里**不要**加 initial_prompt。实测短音频下 Whisper 会把提示词当内容吐出来
+        # （输出「请输出简体中文，并加上标点。」这种鬼话），一句就结束。要引导语就设 ASR_PROMPT。
+        prompt = (os.environ.get("ASR_PROMPT") or "").strip() or None
         segments, info = model.transcribe(
             str(wav),
             language=(language or None),
             beam_size=1,
             vad_filter=vad_filter,
             condition_on_previous_text=False,
-            initial_prompt="以下是中文口语内容，请输出简体中文，并加上标点。",
+            initial_prompt=prompt,
             **extra,
         )
         total = float(getattr(info, "duration", 0) or 0)

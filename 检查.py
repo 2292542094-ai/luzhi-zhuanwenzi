@@ -94,13 +94,20 @@ def check_models():
     section("5. 识别模型")
     mdir = HERE / "models"
     if not mdir.is_dir():
-        print("      还没有 models 目录（第一次转写时会自动下载，正常）")
+        print("      还没有 models 目录（双击「下模型.cmd」会下，正常）")
+        return
+    flat = [d for d in mdir.iterdir() if (d / "model.bin").is_file()]
+    if flat:
+        for d in flat:
+            size = (d / "model.bin").stat().st_size / 1024 ** 3
+            ok("模型已就绪：%s（%.1f GB）" % (d.name, size))
         return
     total = sum(f.stat().st_size for f in mdir.rglob("*") if f.is_file())
     if total > 100 * 1024 * 1024:
-        ok("模型已下载：%.1f GB" % (total / 1024 ** 3))
+        print("      有旧版模型缓存 %.1f GB；双击「下模型.cmd」会整理成新版布局" % (total / 1024 ** 3))
     else:
-        print("      模型还没下（第一次转写会下 1~3GB，正常）")
+        bad("模型还没下",
+            "双击「下模型.cmd」下一遍（约 3GB，断了重跑会接着下）")
 
 
 def check_port():

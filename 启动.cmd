@@ -32,6 +32,30 @@ if not exist "%ASR_MODEL_DIR%" mkdir "%ASR_MODEL_DIR%"
 if not exist "%HERE%_tmp" mkdir "%HERE%_tmp"
 set "TMP=%HERE%_tmp"
 
+rem ---------- 已经在跑就别起第二个（第二个会因端口被占直接退掉） ----------
+netstat -ano | findstr "LISTENING" | findstr ":8766" >nul 2>nul
+if not errorlevel 1 (
+  echo 工具已经在跑了，直接开页面。
+  start "" http://localhost:8766
+  timeout /t 2 >nul
+  exit /b 0
+)
+
+rem ---------- 模型没有就先下（断了会接着下，重复跑没事） ----------
+if defined ASR_MODEL goto model_ok
+nvidia-smi --query-gpu=name --format=csv,noheader >nul 2>nul
+if errorlevel 1 (set "ASR_MODEL=small") else (set "ASR_MODEL=large-v3")
+:model_ok
+if not exist "%ASR_MODEL_DIR%\%ASR_MODEL%\model.bin" (
+  echo 第一次用，先下识别模型 %ASR_MODEL%（中途断了重跑本文件即可，会接着下）
+  "%VENV%\Scripts\python.exe" -u "%HERE%下模型.py" %ASR_MODEL%
+  if errorlevel 1 (
+    echo 模型没下完，网络恢复后重跑本文件会从断点继续。
+    pause
+    exit /b 1
+  )
+)
+
 echo 正在启动，浏览器会自动打开 http://localhost:8766
 echo 用完了直接关掉这个黑窗口。
 echo.
