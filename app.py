@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import io
+import itertools
 import os
 import queue
 import re
@@ -118,7 +119,10 @@ async def api_netdisk_test(payload: dict):
 
 # ---------------------------------------------------------------- 后台队列
 
-Q: queue.Queue = queue.Queue()
+Q: queue.PriorityQueue = queue.PriorityQueue()
+# 排队优先级：识别比下载先跑。不然一次贴 8 个 P，会先把 8 个视频全下完才轮到第 1 个出稿
+PRIO = {"transcribe": 1, "download": 2, "batch": 2}
+_seq = itertools.count()
 # 队列里还等着跑的任务（已取消的不算），页面/健康检查报「排队中」用这个，别把停掉的也算进去
 WAITING: set[str] = set()
 _wait_lock = threading.Lock()
@@ -153,7 +157,7 @@ def _clear_stop(jid: str) -> None:
 def enqueue(kind: str, jid: str, **kw) -> None:
     with _wait_lock:
         WAITING.add(jid)
-    Q.put({"kind": kind, "jid": jid, **kw})
+    Q.put((PRIO.get(kind, 2), next(_seq), {"kind": kind, "jid": jid, **kw}))
 
 
 def _throttle(min_gap: float = 0.8):
@@ -199,7 +203,7 @@ def _was_cancelled(jid: str) -> bool:
 
 def worker_loop():
     while True:
-        task = Q.get()
+        _prio, _n, task = Q.get()
         jid = task["jid"]
         with _wait_lock:
             WAITING.discard(jid)
@@ -226,6 +230,26 @@ def worker_loop():
 
 
 threading.Thread(target=worker_loop, daemon=True).start()
+
+
+def _recover_stuck() -> None:
+    """重启以后把没跑完的任务接回去，别让它们永远停在「排队中/下载中」。"""
+    n = 0
+    for job in store.list_jobs(limit=500):
+        st = job.get("status")
+        jid = job["id"]
+        if st not in ("queued", "downloading", "transcribing", "working"):
+            continue
+        if job.get("media") and (store.job_dir(jid) / job["media"]).exists():
+            # 文件已经在本地了，只差识别
+            if not job.get("cues"):
+                enqueue("transcribe", jid, start=None, end=None, language="zh")
+                n += 1
+        elif job.get("source"):
+            enqueue("download", jid, url=job["source"])
+            n += 1
+    if n:
+        print(f"[恢复] 把 {n} 个没跑完的任务重新排上", flush=True)
 
 
 def do_download(jid: str, url: str) -> None:
@@ -766,3 +790,7 @@ async def _startup():
             print(f"[cleanup] 清掉了 {n} 个过期任务")
     except Exception as e:                            # noqa: BLE001
         print("[cleanup] 失败", e)
+
+
+# 所有函数都定义完了再恢复，否则 worker 会在 do_download 还没定义时就去调它
+_recover_stuck()
