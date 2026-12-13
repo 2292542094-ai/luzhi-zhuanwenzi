@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -14,6 +15,10 @@ TMP = DATA / "tmp"
 
 for _d in (JOBS, CLIPS, TMP):
     _d.mkdir(parents=True, exist_ok=True)
+
+# 读-改-写要在同一把锁里：后台识别线程的进度回调和「停止」接口可能同时写同一个任务，
+# 不然迟到的进度会把已取消的任务改回「识别中」。
+_LOCK = threading.Lock()
 
 
 def new_id() -> str:
@@ -64,11 +69,22 @@ def create(**fields) -> dict:
 
 
 def update(job_id: str, **fields) -> dict | None:
-    job = load(job_id)
-    if not job:
-        return None
-    job.update(fields)
-    return save(job)
+    with _LOCK:
+        job = load(job_id)
+        if not job:
+            return None
+        job.update(fields)
+        return save(job)
+
+
+def update_if(job_id: str, cond, **fields) -> dict | None:
+    """条件写：读、判、写在同一把锁里。cond(job) 返回假就整次丢掉（返回 None）。"""
+    with _LOCK:
+        job = load(job_id)
+        if not job or not cond(job):
+            return None
+        job.update(fields)
+        return save(job)
 
 
 def list_jobs(limit: int = 30) -> list[dict]:

@@ -132,6 +132,12 @@ _trans_q: set[str] = set()        # 已经排上「识别」的任务，防止�
 STOP: dict[str, threading.Event] = {}
 # 被「停止」甩掉的识别线程还有几个没死透（GPU 还被它占着），下一个任务先等等它
 ORPHANS = 0
+# ORPHANS 的加减要跟「线程是否还活着」在同一个锁下判断，否则线程刚好在主流程
+# 打标记前退出时，计数只加不减，后面排队的任务就永远等下去。
+_orphan_lock = threading.Lock()
+# 每次识别给一个编号。光凭 jid 分不出「这是第几轮」，取消后重开时上一轮没死透的
+# 进度回调就会来写新一轮的进度；带上编号，对不上就整次丢掉。
+_RUNSEQ = itertools.count(1)
 
 
 class Stopped(Exception):
@@ -200,15 +206,33 @@ def do_batch(pairs: list[tuple[str, str]], language: str = "zh") -> None:
 
 def _mark_cancelled(jid: str, message: str = "已停止（这段没转完，重新转即可）") -> None:
     """已经在别处标成 cancelled 就别覆盖，避免「正在停止…」这种中间态留在页面上。"""
-    job = store.load(jid) or {}
-    if job.get("status") == "cancelled":
-        return
-    store.update(jid, status="cancelled", message=message, progress=0.0)
+    store.update_if(jid, lambda job: job.get("status") != "cancelled",
+                    status="cancelled", message=message, progress=0.0)
 
 
 def _was_cancelled(jid: str) -> bool:
     """用户点过停止（含后台线程还没来得及收尾的情况）。"""
     return stop_event(jid).is_set() or (store.load(jid) or {}).get("status") == "cancelled"
+
+
+def _write_live(jid: str, **fields) -> bool:
+    """不带轮次的写入：任务一旦被停止，迟到的进度回调就整次丢弃，不许再改状态和提示。"""
+    def ok(job: dict) -> bool:
+        return job.get("status") != "cancelled" and not stop_event(jid).is_set()
+    return store.update_if(jid, ok, **fields) is not None
+
+
+def _write_progress(jid: str, run: int, **fields) -> bool:
+    """识别过程中的进度写：必须还是这一轮、也还没被停，才许写。
+
+    取消之后迟到的回调不能覆盖取消状态、提示、结果；用户停了又重新开始，
+    上一轮没死透的线程因为 run 对不上，也影响不到新一轮。
+    """
+    def ok(job: dict) -> bool:
+        return (job.get("run") == run
+                and job.get("status") != "cancelled"
+                and not stop_event(jid).is_set())
+    return store.update_if(jid, ok, **fields) is not None
 
 
 def worker_loop():
@@ -221,7 +245,7 @@ def worker_loop():
             _deq_trans(jid)          # 已经在跑了，允许之后重新排（比如用户重转）
         try:
             if stop_event(jid).is_set():          # 排队期间就被停了
-                store.update(jid, status="cancelled", message="已停止")
+                _mark_cancelled(jid, "已停止")
                 continue
             while ORPHANS:                        # 等被停掉的那个识别线程真正退出
                 time.sleep(1)
@@ -233,7 +257,7 @@ def worker_loop():
             elif task["kind"] == "batch":
                 do_batch(task.get("pairs") or [], task.get("language") or "zh")
         except Stopped:
-            store.update(jid, status="cancelled", message="已停止（这段没转完）")
+            _mark_cancelled(jid, "已停止（这段没转完）")
         except Exception as e:                       # noqa: BLE001
             store.update(jid, status="failed", message=f"{type(e).__name__}: {e}"[:500])
         finally:
@@ -267,7 +291,8 @@ def _recover_stuck() -> None:
 def do_download(jid: str, url: str) -> None:
     if (store.load(jid) or {}).get("status") == "cancelled":   # 排队时就被停了，别再下
         return
-    store.update(jid, status="downloading", progress=0.0, message="开始下载")
+    if not _write_live(jid, status="downloading", progress=0.0, message="开始下载"):
+        return                                     # 这会儿已经被停了，别再往下走
     last = _throttle()
     d = store.job_dir(jid)
     job = store.load(jid) or {}
@@ -277,10 +302,10 @@ def do_download(jid: str, url: str) -> None:
             check_stop(jid)                    # 下载也能停
             if total:
                 pct = min(0.99, got / total)
-                store.update(jid, progress=pct,
-                             message=f"下载中 {got / 1048576:.0f}MB / {total / 1048576:.0f}MB")
+                _write_live(jid, progress=pct,
+                            message=f"下载中 {got / 1048576:.0f}MB / {total / 1048576:.0f}MB")
             else:
-                store.update(jid, message=f"下载中 {got / 1048576:.0f}MB")
+                _write_live(jid, message=f"下载中 {got / 1048576:.0f}MB")
         last(apply)()
 
     path, title = downloader.download(url, d, prog,
@@ -289,7 +314,7 @@ def do_download(jid: str, url: str) -> None:
     if _was_cancelled(jid):                # 下载完才发现用户早点了停止：别复活成「可以转写」
         _mark_cancelled(jid, "已停止")
         return
-    store.update(
+    _write_live(
         jid,
         status="ready",
         progress=1.0,
@@ -320,7 +345,7 @@ def prepare_play(jid: str, path: Path, d: Path) -> tuple[str, dict]:
     play = path.name
     if info["has_video"]:
         if info["vcodec"] not in VIDEO_OK and info["duration"] <= 900:
-            store.update(jid, message="转成手机能播的格式…", progress=0.99)
+            _write_live(jid, message="转成手机能播的格式…", progress=0.99)
             out = d / "preview.mp4"
             try:
                 media.to_h264(path, out)
@@ -328,7 +353,7 @@ def prepare_play(jid: str, path: Path, d: Path) -> tuple[str, dict]:
             except Exception:                        # noqa: BLE001
                 play = path.name
     elif path.suffix.lower() not in AUDIO_OK and info["duration"] <= 1800:
-        store.update(jid, message="转成手机能播的音频…", progress=0.99)
+        _write_live(jid, message="转成手机能播的音频…", progress=0.99)
         out = d / "preview.m4a"
         try:
             media.to_m4a(path, out)
@@ -359,7 +384,12 @@ def do_transcribe(jid: str, start, end, language: str) -> None:
     end = float(end) if end not in (None, "", 0) else float(job.get("duration") or 0)
     if end <= start:
         end = start + 60
-    store.update(jid, status="transcribing", progress=0.0, message="抽取音频")
+    # 这一轮识别的编号：光凭 jid 认不出自己是哪一轮，取消后重开时上一轮没死透的线程
+    # 会来写新一轮的进度，带上编号对不上就丢。
+    run = next(_RUNSEQ)
+    if not _write_live(jid, status="transcribing", progress=0.0,
+                       message="抽取音频", run=run):
+        return                                      # 排队时就点了停止，别再复活
     check_stop(jid)
     wav = d / "audio.wav"
     try:
@@ -373,14 +403,14 @@ def do_transcribe(jid: str, start, end, language: str) -> None:
         raise
     seg_dur = media.probe(wav)["duration"] or (end - start)
     eng = engines.get_engine()
-    store.update(jid, message=f"识别中（{eng.name}）")
+    _write_progress(jid, run, message=f"识别中（{eng.name}）")
     last = _throttle()
 
     def prog(p: float):
         def apply():
             check_stop(jid)                    # 点了停止就抛出去，别等转完
-            store.update(jid, progress=round(p, 3),
-                         message=f"识别中 {p * 100:.0f}%（约 {seg_dur / 60:.1f} 分钟音频）")
+            _write_progress(jid, run, progress=round(p, 3),
+                            message=f"识别中 {p * 100:.0f}%（约 {seg_dur / 60:.1f} 分钟音频）")
         last(apply)()
 
     # 单开一个线程跑识别，主流程盯着「停止」旗子：
@@ -395,23 +425,25 @@ def do_transcribe(jid: str, start, end, language: str) -> None:
             # 判断统一交给 engine.pending：极长句子（30 秒 ≤12 字）也算，别只看 SUSPECT 漏掉
             n_bad = len(engines.pending(box["cues"] or []))
             if n_bad and hasattr(eng, "repair"):
-                store.update(jid, message=f"有 {n_bad} 段像被吞了，逐段重跑")
+                _write_progress(jid, run, message=f"有 {n_bad} 段像被吞了，逐段重跑")
 
                 def rprog(i, total, cue):
                     check_stop(jid)
-                    store.update(jid, message=f"修补吞字段 {i}/{total}")
+                    _write_progress(jid, run, message=f"修补吞字段 {i}/{total}")
 
                 box["cues"] = eng.repair(box["cues"], wav, language, on_progress=rprog)
                 stats = getattr(eng, "last_repair", None) or {}
                 if stats.get("failed"):
-                    store.update(jid, message=f"修补有 {stats['failed']} 段失败，见日志")
+                    _write_progress(jid, run, message=f"修补有 {stats['failed']} 段失败，见日志")
         except Stopped as e:
             box["err"] = e
         except Exception as e:                 # noqa: BLE001
             box["err"] = e
         finally:
-            if box.get("abandoned"):
-                global ORPHANS
+            global ORPHANS
+            with _orphan_lock:
+                if not box.get("abandoned"):
+                    return
                 ORPHANS = max(0, ORPHANS - 1)
 
     th = threading.Thread(target=_run, daemon=True)
@@ -419,8 +451,11 @@ def do_transcribe(jid: str, start, end, language: str) -> None:
     while th.is_alive():
         th.join(0.5)
         if stop_event(jid).is_set():
-            box["abandoned"] = True
-            ORPHANS += 1                       # 这个线程还在收尾，等它自己死
+            # 和线程自己的收尾抢同一把锁：线程已经退出就不加，免得只加不减把队列卡死
+            with _orphan_lock:
+                if th.is_alive():
+                    box["abandoned"] = True
+                    ORPHANS += 1           # 这个线程还在收尾，等它自己死
             try:
                 wav.unlink()
             except OSError:
@@ -437,14 +472,20 @@ def do_transcribe(jid: str, start, end, language: str) -> None:
         wav.unlink()
     except OSError:
         pass
-    store.update(
+    if _was_cancelled(jid):                # 收尾这段时间用户点了停止：别写成完成
+        _mark_cancelled(jid)
+        return
+    done = store.update_if(
         jid,
+        lambda job: job.get("run") == run and job.get("status") != "cancelled",
         status="done",
         progress=1.0,
         message=f"识别完成，共 {len(cues)} 句",
         cues=cues,
         transcribed_range=[round(start, 2), round(end, 2)],
     )
+    if not done:                           # 被取消或被新一轮顶掉：结果不写
+        return
     # 入库，之后能在「录屏搜索」里搜到这句话
     try:
         job = store.load(jid) or {}

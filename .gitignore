@@ -13,3 +13,4 @@ tools/
 *.wav
 *.zip
 .DS_Store
+asr-test-*/
