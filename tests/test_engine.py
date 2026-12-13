@@ -32,6 +32,26 @@ def test_uses_first_attempt_when_it_works():
     assert e.calls[0] == {"language": "zh", "vad_filter": True}
 
 
+class ChoppyModel(FakeModel):
+    """覆盖满、但有几处吞字段（长句只有几个字）——真实直播就是这种。"""
+
+    def _run(self, wav, language=None, vad_filter=True, on_progress=None):
+        self.calls.append({"language": language, "vad_filter": vad_filter})
+        if not vad_filter:
+            return []
+        return [{"start": 0.0, "end": 12.0, "text": "嗯"},
+                {"start": 12.0, "end": 24.0, "text": "啊"},
+                {"start": 24.0, "end": 36.0, "text": "呀"}]
+
+
+def test_does_not_redo_whole_file_just_because_of_choppy_cues():
+    """吞字段由 repair 单独重听，不该为它把整片重转 2 遍（那会慢 3 倍）。"""
+    e = ChoppyModel(lambda lang, vad: vad)
+    cues = e.transcribe("x.wav", language="zh", duration=36.0)
+    assert len(e.calls) == 1, f"整片被重跑了 {len(e.calls)} 遍"
+    assert len(cues) == 3
+
+
 def test_falls_back_when_vad_swallows_everything():
     e = FakeModel(lambda lang, vad: not vad)          # 只有关掉 VAD 才说话
     cues = e.transcribe("x.wav", language="zh")

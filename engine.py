@@ -199,8 +199,9 @@ class LocalWhisper:
             q = quality(cues, duration)
             if cues and (best_q is None or q["score"] > best_q["score"]):
                 best, best_q = cues, q
-            # 达标就不必再试：覆盖够了、吞字不多
-            if cues and q["coverage"] >= 0.55 and q["bad"] < 3:
+            # 覆盖够了就用，别再整片重跑。几处吞字段交给 repair 单独重听；
+            # 为了「bad < 3」把整片重转 2 遍，会让长录屏慢 3 倍（2026-12-13 修）。
+            if cues and q["coverage"] >= 0.55:
                 break
         return best
 
