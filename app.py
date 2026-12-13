@@ -126,6 +126,7 @@ _seq = itertools.count()
 # 队列里还等着跑的任务（已取消的不算），页面/健康检查报「排队中」用这个，别把停掉的也算进去
 WAITING: set[str] = set()
 _wait_lock = threading.Lock()
+_trans_q: set[str] = set()        # 已经排上「识别」的任务，防止重复排
 
 # 每个任务一个「停止」旗子。点了停止就把旗子立起来，跑着的循环看到就自己收手。
 STOP: dict[str, threading.Event] = {}
@@ -156,8 +157,17 @@ def _clear_stop(jid: str) -> None:
 
 def enqueue(kind: str, jid: str, **kw) -> None:
     with _wait_lock:
+        if kind == "transcribe":
+            if jid in _trans_q:          # 同一个任务别排两次（自动转写 + 用户点了一下）
+                return
+            _trans_q.add(jid)
         WAITING.add(jid)
     Q.put((PRIO.get(kind, 2), next(_seq), {"kind": kind, "jid": jid, **kw}))
+
+
+def _deq_trans(jid: str) -> None:
+    with _wait_lock:
+        _trans_q.discard(jid)
 
 
 def _throttle(min_gap: float = 0.8):
@@ -207,6 +217,8 @@ def worker_loop():
         jid = task["jid"]
         with _wait_lock:
             WAITING.discard(jid)
+        if task["kind"] == "transcribe":
+            _deq_trans(jid)          # 已经在跑了，允许之后重新排（比如用户重转）
         try:
             if stop_event(jid).is_set():          # 排队期间就被停了
                 store.update(jid, status="cancelled", message="已停止")
@@ -288,6 +300,11 @@ def do_download(jid: str, url: str) -> None:
         duration=info["duration"],
         has_video=info["has_video"],
     )
+    # 下完就接着识别（识别优先级高于下载）→ 一次贴一堆 P 也能一个一个出稿，
+    # 不会像以前那样「先把所有视频全下完，你干等」
+    if not _was_cancelled(jid):
+        enqueue("transcribe", jid, start=None, end=None,
+                language=job.get("language") or "zh")
 
 
 AUDIO_OK = (".mp3", ".m4a", ".aac", ".ogg", ".wav")
@@ -556,6 +573,7 @@ async def api_cancel(jid: str):
     if job.get("status") in ("done", "failed", "cancelled", "ready"):
         return {"ok": True, "job": trim(job)}
     stop_event(jid).set()
+    _deq_trans(jid)                 # 允许用户停了以后再重新排识别
     _mark_cancelled(jid)            # 立刻标成已停止，页面下一次轮询就看到，不等后台线程收尾
     return {"ok": True, "job": trim(store.load(jid) or job)}
 
