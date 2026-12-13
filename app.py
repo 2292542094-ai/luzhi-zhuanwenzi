@@ -300,11 +300,7 @@ def do_download(jid: str, url: str) -> None:
         duration=info["duration"],
         has_video=info["has_video"],
     )
-    # 下完就接着识别（识别优先级高于下载）→ 一次贴一堆 P 也能一个一个出稿，
-    # 不会像以前那样「先把所有视频全下完，你干等」
-    if not _was_cancelled(jid):
-        enqueue("transcribe", jid, start=None, end=None,
-                language=job.get("language") or "zh")
+    # 下完就停在这儿，等用户自己点「开始识别」，不自动转
 
 
 AUDIO_OK = (".mp3", ".m4a", ".aac", ".ogg", ".wav")

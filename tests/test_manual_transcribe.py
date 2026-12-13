@@ -1,14 +1,13 @@
-"""下载完要自动接着识别：不然一次贴 8 个 P 会「全下完才开始识别」，前面全干等。"""
+"""下载完不许自动识别：必须等用户自己点「开始识别」。"""
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-Path(sys.prefix, "site-packages")  # noqa: B018  (保持导入顺序稳定)
 
 
-def test_download_chains_transcribe(tmp_path, monkeypatch):
+def test_download_does_not_auto_transcribe(tmp_path, monkeypatch):
     import app as A
 
     calls: list[tuple[str, str]] = []
@@ -27,5 +26,6 @@ def test_download_chains_transcribe(tmp_path, monkeypatch):
     job = A.store.create(title="待测", source="https://example.com/v.mp4", kind="url")
     A.do_download(job["id"], "https://example.com/v.mp4")
 
-    assert (job["id"], "ready") == (job["id"], (A.store.load(job["id"]) or {}).get("status"))
-    assert ("transcribe", job["id"]) in calls, "下完没接着排识别：%s" % calls
+    done = A.store.load(job["id"]) or {}
+    assert done.get("status") == "ready", done.get("status")
+    assert calls == [], "下载完自己偷偷排了识别：%s" % calls
