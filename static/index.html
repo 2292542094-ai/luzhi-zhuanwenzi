@@ -256,6 +256,7 @@ $('btnUrl').onclick = async () => {
     const job = await api('api/jobs/url', {method:'POST', body: JSON.stringify({url})});
     $('url').value = ''; openJob(job.id);
     if((job.count || 1) > 1) toast(`这是个多 P 视频，${job.count} 段都排进队列了`);
+    loadJobs();
   }catch(e){ toast(e.message); }
   finally{ $('btnUrl').disabled = false; }
 };
@@ -347,15 +348,18 @@ async function openJob(id){
 }
 function startPoll(id){
   clearInterval(timer);
+  let lastList = Date.now();
   timer = setInterval(async () => {
     try{
       // 轮询只要轻量信息（不带几千句字幕），页面才不卡
       const light = await api('api/jobs/' + id + '?light=1');
       if(!cur || cur.id !== light.id) return;
+      // 历史列表也跟着动（多 P 一次建好几个任务，不刷就看不见）
+      if(Date.now() - lastList > 4000){ lastList = Date.now(); loadJobs(); }
       const settled = ['ready','done','failed','cancelled'].includes(light.status);
       if(settled){
         const full = await api('api/jobs/' + id);   // 结束了拿一次全量
-        cur = full; renderJob(full); clearInterval(timer); return;
+        cur = full; renderJob(full); loadJobs(); clearInterval(timer); return;
       }
       cur = Object.assign({}, cur, light);
       renderJob(cur);

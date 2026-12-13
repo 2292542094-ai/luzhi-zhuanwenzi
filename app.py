@@ -119,6 +119,9 @@ async def api_netdisk_test(payload: dict):
 # ---------------------------------------------------------------- 后台队列
 
 Q: queue.Queue = queue.Queue()
+# 队列里还等着跑的任务（已取消的不算），页面/健康检查报「排队中」用这个，别把停掉的也算进去
+WAITING: set[str] = set()
+_wait_lock = threading.Lock()
 
 # 每个任务一个「停止」旗子。点了停止就把旗子立起来，跑着的循环看到就自己收手。
 STOP: dict[str, threading.Event] = {}
@@ -148,6 +151,8 @@ def _clear_stop(jid: str) -> None:
 
 
 def enqueue(kind: str, jid: str, **kw) -> None:
+    with _wait_lock:
+        WAITING.add(jid)
     Q.put({"kind": kind, "jid": jid, **kw})
 
 
@@ -196,6 +201,8 @@ def worker_loop():
     while True:
         task = Q.get()
         jid = task["jid"]
+        with _wait_lock:
+            WAITING.discard(jid)
         try:
             if stop_event(jid).is_set():          # 排队期间就被停了
                 store.update(jid, status="cancelled", message="已停止")
@@ -684,7 +691,9 @@ def _quote(s: str) -> str:
 @app.get("/api/health")
 async def api_health():
     return {"ok": True, "engine": engines.get_engine().name,
-            "queue": Q.qsize(), "auth": bool(PASSWORD)}
+            "queue": len([j for j in list(WAITING)
+                          if (store.load(j) or {}).get("status") != "cancelled"]),
+            "auth": bool(PASSWORD)}
 
 
 # ---------------------------------------------------------------- 字幕库（搜索）
