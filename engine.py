@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -38,6 +39,28 @@ def suspects(cues: list[dict], rule=SUSPECT) -> list[dict]:
     min_dur, max_chars = rule
     return [c for c in cues
             if (c["end"] - c["start"]) >= min_dur and _nchars(c["text"]) <= max_chars]
+
+
+def pending(cues: list[dict]) -> list[dict]:
+    """要重听的段：先挑剔的（极长句），再普通可疑句，按区间去重。
+
+    不能写成 `suspects(EXTREME) or suspects(SUSPECT)`：极长句里只要有一段
+    重听没改善，这个 `or` 每轮都只吐极长句，后面的普通可疑句永远轮不到（漏修）。
+    """
+    seen: set[tuple[float, float]] = set()
+    out: list[dict] = []
+    for rule in (EXTREME, SUSPECT):
+        for c in suspects(cues, rule):
+            key = (c["start"], c["end"])
+            if key not in seen:
+                seen.add(key)
+                out.append(c)
+    return out
+
+
+def needs_repair(cues: list[dict]) -> bool:
+    """入口统一走这里：调用方不用自己判断 SUSPECT/EXTREME 两套规则。"""
+    return bool(pending(cues))
 
 
 def quality(cues: list[dict], duration: float | None = None) -> dict:
@@ -220,17 +243,27 @@ class LocalWhisper:
             if not wav:
                 return cues
             src, cleanup = _ascii_copy(wav)
+        # 这一段修补的账：试了几段、修好几段、炸了几段。炸掉的不许悄悄吞。
+        self.last_repair = {"attempted": 0, "fixed": 0, "failed": 0}
         try:
             model = self._load()
             for _ in range(max(1, rounds)):
-                todo = suspects(cues, EXTREME) or suspects(cues, SUSPECT)
+                todo = pending(cues)
                 if not todo:
                     break
                 fixed = 0
                 for i, cue in enumerate(todo):
                     if on_progress:
                         on_progress(i + 1, len(todo), cue)
-                    segs = self._clip_seg(model, src, cue, language, slicer)
+                    self.last_repair["attempted"] += 1
+                    try:
+                        segs = self._clip_seg(model, src, cue, language, slicer)
+                    except Exception as exc:              # noqa: BLE001
+                        # 一段切片/重听炸了只损失这一段，别的可疑段接着修
+                        self.last_repair["failed"] += 1
+                        print("[修补] %.1f-%.1fs 重听失败：%r" %
+                              (cue["start"], cue["end"], exc), file=sys.stderr)
+                        continue
                     if not segs:
                         continue
                     # 字没变多说明这段本来就没什么内容，别动
@@ -238,6 +271,7 @@ class LocalWhisper:
                         continue
                     cues = _splice(cues, cue, segs)
                     fixed += 1
+                    self.last_repair["fixed"] += 1
                 if not fixed:
                     break
         finally:

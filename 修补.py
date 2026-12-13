@@ -55,7 +55,7 @@ def run(filters: list[str], dry: bool) -> None:
         cues = job.get("cues") or []
         if not cues:
             continue
-        bad_before = len(engines.suspects(cues))
+        bad_before = len(engines.pending(cues))
         if not bad_before:
             print(f"[跳过] {title}  没问题")
             continue
@@ -97,7 +97,7 @@ def run(filters: list[str], dry: bool) -> None:
             except OSError:
                 pass
 
-        bad_after = len(engines.suspects(new_cues))
+        bad_after = len(engines.pending(new_cues))
         if len(new_cues) <= len(cues):
             print(f"   没拆出新句，保持原样（{bad_after} 段仍可疑）")
             continue
