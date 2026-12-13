@@ -255,6 +255,7 @@ $('btnUrl').onclick = async () => {
   try{
     const job = await api('api/jobs/url', {method:'POST', body: JSON.stringify({url})});
     $('url').value = ''; openJob(job.id);
+    if((job.count || 1) > 1) toast(`这是个多 P 视频，${job.count} 段都排进队列了`);
   }catch(e){ toast(e.message); }
   finally{ $('btnUrl').disabled = false; }
 };

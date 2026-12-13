@@ -13,6 +13,7 @@ from pathlib import Path
 
 from fastapi import (Depends, FastAPI, HTTPException, Request, UploadFile,
                      Form)
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
 
@@ -186,6 +187,11 @@ def _mark_cancelled(jid: str, message: str = "已停止（这段没转完，重�
     store.update(jid, status="cancelled", message=message, progress=0.0)
 
 
+def _was_cancelled(jid: str) -> bool:
+    """用户点过停止（含后台线程还没来得及收尾的情况）。"""
+    return stop_event(jid).is_set() or (store.load(jid) or {}).get("status") == "cancelled"
+
+
 def worker_loop():
     while True:
         task = Q.get()
@@ -216,6 +222,8 @@ threading.Thread(target=worker_loop, daemon=True).start()
 
 
 def do_download(jid: str, url: str) -> None:
+    if (store.load(jid) or {}).get("status") == "cancelled":   # 排队时就被停了，别再下
+        return
     store.update(jid, status="downloading", progress=0.0, message="开始下载")
     last = _throttle()
     d = store.job_dir(jid)
@@ -235,6 +243,9 @@ def do_download(jid: str, url: str) -> None:
     path, title = downloader.download(url, d, prog,
                                       audio_only=(job.get("mode") == "audio"))
     play, info = prepare_play(jid, path, d)
+    if _was_cancelled(jid):                # 下载完才发现用户早点了停止：别复活成「可以转写」
+        _mark_cancelled(jid, "已停止")
+        return
     store.update(
         jid,
         status="ready",
@@ -430,6 +441,24 @@ async def api_job_url(payload: dict):
     url = str(payload.get("url") or "").strip()
     if not url.startswith("http"):
         raise HTTPException(status_code=400, detail="链接要 http 开头")
+
+    # 多 P 视频：几个 P 就建几个任务，不然只会转第 1 P
+    pages = []
+    if downloader.detect(url) == "bilibili":
+        pages = await run_in_threadpool(downloader.bili_pages, url)
+    if len(pages) > 1:
+        jobs = []
+        for pg in pages:
+            u = downloader.with_p(url, pg["p"])
+            job = store.create(kind="url", source=u, title=pg["title"],
+                               status="queued", message="排队中")
+            enqueue("download", job["id"], url=u)
+            jobs.append(store.load(job["id"]) or job)
+        first = dict(jobs[0])
+        first["count"] = len(jobs)
+        first["ids"] = [j["id"] for j in jobs]
+        return first
+
     job = store.create(kind="url", source=url, title=url, status="queued",
                        message="排队中")
     enqueue("download", job["id"], url=url)

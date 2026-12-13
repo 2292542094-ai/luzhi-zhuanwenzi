@@ -115,6 +115,55 @@ def find_bvid(url: str, session=None) -> str:
     raise DownloadError("没认出 BV 号")
 
 
+def split_p(url: str) -> int:
+    """链接里的 ?p=N，没有就是第 1 P。"""
+    m = re.search(r"[?&]p=(\d+)", url or "")
+    return max(1, int(m.group(1))) if m else 1
+
+
+def with_p(url: str, p: int) -> str:
+    """把链接改成第 p P（清掉原有 p 参数）。"""
+    base = re.sub(r"[?&]p=\d+", "", url or "")
+    if p <= 1:
+        return base
+    return base + ("&" if "?" in base else "?") + f"p={p}"
+
+
+def bili_pages(url: str, session=None) -> list[dict]:
+    """多 P 视频的分段列表；单 P 或拿不到就返回 []。"""
+    s = session
+    try:
+        if s is None:
+            s = _session("chrome")
+            s.get("https://www.bilibili.com/", timeout=20)
+        bv = find_bvid(url, s)
+        view = s.get(f"https://api.bilibili.com/x/web-interface/view?bvid={bv}",
+                     timeout=20, headers={"Referer": "https://www.bilibili.com/"}).json()
+        if view.get("code") != 0:
+            return []
+        pages = (view.get("data") or {}).get("pages") or []
+        if len(pages) <= 1:
+            return []
+        title = view["data"].get("title") or bv
+        out = []
+        for i, pg in enumerate(pages):
+            n = pg.get("page") or i + 1
+            part = (pg.get("part") or "").strip()
+            flat = "".join(part.split())
+            flat_title = "".join(title.split())
+            if not part or flat == flat_title:
+                label = f"{title} P{n}"          # 分 P 名就是总标题，别重复
+            elif flat.startswith(flat_title):
+                label = f"{part} P{n}"           # 分 P 名是在总标题后面加了字
+            else:
+                label = f"{title} P{n} {part}"
+            out.append({"p": n, "title": label, "cid": pg.get("cid"),
+                        "duration": pg.get("duration") or 0})
+        return out
+    except Exception:                                   # noqa: BLE001
+        return []
+
+
 def _bilibili(url: str, outdir: Path, on_progress=None) -> tuple[Path, str]:
     # 国内云 IP 直接打 B站接口会 412，先用真浏览器指纹访问首页拿到 buvid3
     s = _session("chrome")
@@ -126,7 +175,26 @@ def _bilibili(url: str, outdir: Path, on_progress=None) -> tuple[Path, str]:
     if view.get("code") != 0:
         raise DownloadError(f"B站接口: {view.get('message')}")
     data = view["data"]
-    cid, title = data["cid"], (data.get("title") or bv)
+    base_title = data.get("title") or bv
+    pages = data.get("pages") or []
+    want = split_p(url)
+    title = base_title
+    if len(pages) > 1:                                   # 多 P：按 ?p=N 取对应分段
+        if want > len(pages):
+            raise DownloadError(f"这条视频只有 {len(pages)} P，没有第 {want} P")
+        pg = pages[want - 1]
+        cid = pg.get("cid")
+        part = (pg.get("part") or "").strip()
+        flat = "".join(part.split())
+        flat_base = "".join(base_title.split())
+        if not part or flat == flat_base:
+            title = f"{base_title} P{want}"
+        elif flat.startswith(flat_base):
+            title = f"{part} P{want}"
+        else:
+            title = f"{base_title} P{want} {part}"
+    else:
+        cid = data["cid"]
     pu = (f"https://api.bilibili.com/x/player/playurl?bvid={bv}&cid={cid}"
           f"&qn=64&fnval=0&platform=html5&high_quality=1")
     play = s.get(pu, timeout=25, headers=ref).json()

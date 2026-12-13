@@ -49,6 +49,13 @@ def ytdlp(args: list[str]) -> subprocess.CompletedProcess:
 
 def expand(url: str) -> list[dict]:
     """把一个链接展开成 [{url,title,duration}]；合集/多P/收藏夹会展开成多条。"""
+    import downloader
+
+    if downloader.detect(url) == "bilibili":            # 多 P 视频按分段展开
+        pages = downloader.bili_pages(url)
+        if len(pages) > 1:
+            return [{"url": downloader.with_p(url, pg["p"]), "title": pg["title"],
+                     "duration": pg["duration"]} for pg in pages]
     r = ytdlp(["--flat-playlist", "--dump-single-json", "--no-warnings", url])
     if r.returncode != 0 or not r.stdout.strip():
         # 不是合集，当成单条
