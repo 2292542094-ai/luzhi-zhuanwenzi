@@ -24,17 +24,28 @@ class DownloadError(RuntimeError):
     pass
 
 
+class Cancelled(Exception):
+    pass
+
+
 def detect(url: str) -> str:
-    u = (url or "").lower()
-    if any(k in u for k in NETDISK):
+    if not url or len(url) > 8192 or any(c.isspace() or ord(c) < 32 for c in url):
+        return "bad"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host or parsed.scheme not in {"http", "https"} or parsed.username is not None:
+            return "bad"
+        _ = parsed.port
+    except ValueError:
+        return "bad"
+    if any(host == k or host.endswith("." + k) for k in NETDISK):
         return "netdisk"
-    if "bilibili.com" in u or "b23.tv" in u:
+    if host == "b23.tv" or host == "bilibili.com" or host.endswith(".bilibili.com"):
         return "bilibili"
-    if re.search(r"\.(mp4|m4a|mp3|mov|mkv|webm|flv)(\?|#|$)", u):
+    if re.search(r"\.(mp4|m4a|mp3|mov|mkv|webm|flv)$", parsed.path.lower()):
         return "direct"
-    if u.startswith("http"):
-        return "unknown"
-    return "bad"
+    return "unknown"
 
 
 def _session(impersonate="chrome"):
@@ -69,19 +80,18 @@ def download(url: str, outdir: str | Path,
         raise DownloadError("这不是一个 http 链接")
 
     errors = []
-    if audio_only and kind == "bilibili":
-        try:
-            return _via_ytdlp(url, outdir, on_progress, audio_only=True)
-        except Exception as e:                          # noqa: BLE001
-            errors.append(f"yt-dlp 音频: {e}")
     if kind == "bilibili" and not audio_only:
         try:
             return _bilibili(url, outdir, on_progress)
+        except Cancelled:
+            raise
         except Exception as e:                          # noqa: BLE001
             errors.append(f"B站: {e}")
 
     try:
         return _via_ytdlp(url, outdir, on_progress, audio_only=audio_only)
+    except Cancelled:
+        raise
     except Exception as e:                              # noqa: BLE001
         errors.append(f"yt-dlp: {e}")
 
@@ -91,6 +101,8 @@ def download(url: str, outdir: str | Path,
             title = urllib.parse.unquote(Path(urllib.parse.urlparse(url).path).name)
             _http_download(url, dst, on_progress)
             return dst, title
+        except Cancelled:
+            raise
         except Exception as e:                          # noqa: BLE001
             errors.append(f"http: {e}")
 
@@ -225,7 +237,7 @@ def _concat(parts: list[Path], dst: Path) -> Path:
     cmd = [media.FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
            "-f", "concat", "-safe", "0", "-i", str(listing),
            "-c", "copy", str(dst)]
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=True, capture_output=True, timeout=1800)
     listing.unlink(missing_ok=True)
     for p in parts:
         p.unlink(missing_ok=True)

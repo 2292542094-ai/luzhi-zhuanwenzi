@@ -71,6 +71,7 @@ def test_bili_pages_ignores_error():
 
 
 def test_url_job_splits_multipart_into_jobs(monkeypatch):
+    monkeypatch.setattr(app, "enqueue", lambda *a, **kw: None)
     monkeypatch.setattr(downloader, "bili_pages",
                         lambda url, session=None: [
                             {"p": p["page"], "title": f"晚个播 P{p['page']} {p['part']}",
@@ -92,6 +93,7 @@ def test_url_job_splits_multipart_into_jobs(monkeypatch):
 
 
 def test_url_job_single_video_stays_one(monkeypatch):
+    monkeypatch.setattr(app, "enqueue", lambda *a, **kw: None)
     monkeypatch.setattr(downloader, "bili_pages", lambda url, session=None: [])
     with TestClient(app.app) as client:
         r = client.post("/api/jobs/url",

@@ -6,6 +6,8 @@ import hmac
 import io
 import itertools
 import os
+import math
+import logging
 import queue
 import re
 import threading
@@ -124,56 +126,42 @@ Q: queue.PriorityQueue = queue.PriorityQueue()
 PRIO = {"transcribe": 1, "download": 2, "batch": 2}
 _seq = itertools.count()
 # 队列里还等着跑的任务（已取消的不算），页面/健康检查报「排队中」用这个，别把停掉的也算进去
-WAITING: set[str] = set()
-_wait_lock = threading.Lock()
-_trans_q: set[str] = set()        # 已经排上「识别」的任务，防止重复排
-
-# 每个任务一个「停止」旗子。点了停止就把旗子立起来，跑着的循环看到就自己收手。
-STOP: dict[str, threading.Event] = {}
-# 被「停止」甩掉的识别线程还有几个没死透（GPU 还被它占着），下一个任务先等等它
-ORPHANS = 0
-# ORPHANS 的加减要跟「线程是否还活着」在同一个锁下判断，否则线程刚好在主流程
-# 打标记前退出时，计数只加不减，后面排队的任务就永远等下去。
-_orphan_lock = threading.Lock()
-# 每次识别给一个编号。光凭 jid 分不出「这是第几轮」，取消后重开时上一轮没死透的
-# 进度回调就会来写新一轮的进度；带上编号，对不上就整次丢掉。
-_RUNSEQ = itertools.count(1)
+WAITING = set()
+_wait_lock = threading.RLock()
+STOP = {}
+_active = {}
+_log = logging.getLogger("uvicorn.error")
 
 
-class Stopped(Exception):
-    """用户点了停止。不当成错误处理，任务状态记 cancelled。"""
+class Stopped(downloader.Cancelled):
+    """本轮停止，不能影响下一轮。"""
 
 
-def stop_event(jid: str) -> threading.Event:
-    ev = STOP.get(jid)
-    if ev is None:
-        ev = threading.Event()
-        STOP[jid] = ev
-    return ev
+def stop_event(jid):
+    with _wait_lock:
+        return STOP.setdefault(jid, threading.Event())
 
 
-def check_stop(jid: str) -> None:
+def check_stop(jid):
     if stop_event(jid).is_set():
         raise Stopped(jid)
 
 
-def _clear_stop(jid: str) -> None:
-    STOP.pop(jid, None)
-
-
-def enqueue(kind: str, jid: str, **kw) -> None:
+def enqueue(kind, jid, **kw):
+    # 每个队列项独占停止事件。重开只替换登记，不复用旧事件。
     with _wait_lock:
-        if kind == "transcribe":
-            if jid in _trans_q:          # 同一个任务别排两次（自动转写 + 用户点了一下）
-                return
-            _trans_q.add(jid)
-        WAITING.add(jid)
-    Q.put((PRIO.get(kind, 2), next(_seq), {"kind": kind, "jid": jid, **kw}))
-
-
-def _deq_trans(jid: str) -> None:
-    with _wait_lock:
-        _trans_q.discard(jid)
+        if kind == "transcribe" and "run" not in kw:
+            job = store.load(jid)
+            if job and job["status"] in {"done", "failed", "ready", "cancelled"}:
+                _schedule(job, kw)
+            return
+        run = kw.get("run")
+        key = (jid, run)
+        if key in WAITING:
+            return
+        event = STOP[jid] = threading.Event()
+        WAITING.add(key)
+        Q.put((PRIO[kind], next(_seq), dict(kind=kind, jid=jid, event=event, **kw)))
 
 
 def _throttle(min_gap: float = 0.8):
@@ -190,20 +178,6 @@ def _throttle(min_gap: float = 0.8):
     return inner
 
 
-def do_batch(pairs: list[tuple[str, str]], language: str = "zh") -> None:
-    """一条龙：逐个下载 → 转写 → 入库。用户不用守着点「开始转写」。"""
-    for jid, url in pairs:
-        try:
-            do_download(jid, url)
-            job = store.load(jid) or {}
-            if job.get("status") != "ready":
-                continue
-            do_transcribe(jid, 0, 0, language)
-        except Exception as e:                       # noqa: BLE001
-            store.update(jid, status="failed",
-                         message=f"{type(e).__name__}: {e}"[:300])
-
-
 def _mark_cancelled(jid: str, message: str = "已停止（这段没转完，重新转即可）") -> None:
     """已经在别处标成 cancelled 就别覆盖，避免「正在停止…」这种中间态留在页面上。"""
     store.update_if(jid, lambda job: job.get("status") != "cancelled",
@@ -217,75 +191,85 @@ def _was_cancelled(jid: str) -> bool:
 
 def _write_live(jid: str, **fields) -> bool:
     """不带轮次的写入：任务一旦被停止，迟到的进度回调就整次丢弃，不许再改状态和提示。"""
+    event = stop_event(jid)
     def ok(job: dict) -> bool:
-        return job.get("status") != "cancelled" and not stop_event(jid).is_set()
+        return job.get("status") != "cancelled" and not event.is_set()
     return store.update_if(jid, ok, **fields) is not None
 
 
-def _write_progress(jid: str, run: int, **fields) -> bool:
-    """识别过程中的进度写：必须还是这一轮、也还没被停，才许写。
+def _write_progress(jid, run, **fields):
+    return store.update_if(jid, lambda j: j.get("run") == run and
+                           j["status"] == "transcribing", **fields) is not None
 
-    取消之后迟到的回调不能覆盖取消状态、提示、结果；用户停了又重新开始，
-    上一轮没死透的线程因为 run 对不上，也影响不到新一轮。
-    """
-    def ok(job: dict) -> bool:
-        return (job.get("run") == run
-                and job.get("status") != "cancelled"
-                and not stop_event(jid).is_set())
-    return store.update_if(jid, ok, **fields) is not None
+
+def _execute(task):
+    jid, event = task["jid"], task["event"]
+    run = task.get("run")
+    with _wait_lock:
+        WAITING.discard((jid, run))
+        if event.is_set():
+            if STOP.get(jid) is event:
+                STOP.pop(jid, None)
+            return
+        _active.update(jid=jid, event=event)
+    try:
+        if task["kind"] == "download":
+            do_download(jid, task["url"])
+        else:
+            do_transcribe(jid, task.get("start"), task.get("end"),
+                          task.get("language", "zh"), run, event)
+    except Stopped:
+        pass  # 取消接口已按轮次落盘
+    except Exception as exc:
+        store.update_if(jid, lambda j: j.get("run") == run and
+                        j["status"] not in ("done", "cancelled"),
+                        status="failed", message=f"{type(exc).__name__}: {exc}"[:500])
+    finally:
+        with _wait_lock:
+            _active.clear()
+            if STOP.get(jid) is event:
+                STOP.pop(jid, None)
 
 
 def worker_loop():
     while True:
-        _prio, _n, task = Q.get()
-        jid = task["jid"]
-        with _wait_lock:
-            WAITING.discard(jid)
-        if task["kind"] == "transcribe":
-            _deq_trans(jid)          # 已经在跑了，允许之后重新排（比如用户重转）
         try:
-            if stop_event(jid).is_set():          # 排队期间就被停了
-                _mark_cancelled(jid, "已停止")
-                continue
-            while ORPHANS:                        # 等被停掉的那个识别线程真正退出
-                time.sleep(1)
-            if task["kind"] == "download":
-                do_download(jid, task["url"])
-            elif task["kind"] == "transcribe":
-                do_transcribe(jid, task.get("start"), task.get("end"),
-                              task.get("language") or "zh")
-            elif task["kind"] == "batch":
-                do_batch(task.get("pairs") or [], task.get("language") or "zh")
-        except Stopped:
-            _mark_cancelled(jid, "已停止（这段没转完）")
-        except Exception as e:                       # noqa: BLE001
-            store.update(jid, status="failed", message=f"{type(e).__name__}: {e}"[:500])
+            _, _, task = Q.get()
+            _execute(task)
+        except Exception as exc:
+            _log.error("任务处理失败，保留上一次记录 (%s)", type(exc).__name__)
         finally:
-            _clear_stop(jid)
             Q.task_done()
 
 
-threading.Thread(target=worker_loop, daemon=True).start()
+_worker = threading.Thread(target=worker_loop, daemon=True)
+_worker.start()
 
 
-def _recover_stuck() -> None:
-    """重启以后把没跑完的任务接回去，别让它们永远停在「排队中/下载中」。"""
-    n = 0
-    for job in store.list_jobs(limit=500):
-        st = job.get("status")
-        jid = job["id"]
-        if st not in ("queued", "downloading", "transcribing", "working"):
+def _has_media(job):
+    name = job.get("media")
+    return bool(name and Path(name).name == name and
+                (store.job_dir(job["id"]) / name).is_file())
+
+
+def _recover_stuck():
+    for job in store.list_jobs(limit=None):
+        if job["status"] not in ("queued", "working", "downloading", "transcribing"):
             continue
-        if job.get("media") and (store.job_dir(jid) / job["media"]).exists():
-            # 文件已经在本地了，只差识别
-            if not job.get("cues"):
-                enqueue("transcribe", jid, start=None, end=None, language="zh")
-                n += 1
-        elif job.get("source"):
-            enqueue("download", jid, url=job["source"])
-            n += 1
-    if n:
-        print(f"[恢复] 把 {n} 个没跑完的任务重新排上", flush=True)
+        jid = job["id"]
+        try:
+            req = job.get("request")
+            if req and _has_media(job):
+                _schedule(job, req)
+            elif (job["kind"] == "url" and not req and not job.get("media")
+                  and job["status"] in ("queued", "downloading")
+                  and downloader.detect(job.get("source")) != "bad"):
+                enqueue("download", jid, url=job["source"])
+            else:
+                store.update(jid, status="failed", progress=0,
+                             message="上次任务中断，旧稿已保留。请确认识别区间或重新提供文件")
+        except Exception as exc:
+            _log.error("无法恢复任务 %s (%s)", jid, type(exc).__name__)
 
 
 def do_download(jid: str, url: str) -> None:
@@ -308,24 +292,33 @@ def do_download(jid: str, url: str) -> None:
                 _write_live(jid, message=f"下载中 {got / 1048576:.0f}MB")
         last(apply)()
 
+    started = time.monotonic()
     path, title = downloader.download(url, d, prog,
                                       audio_only=(job.get("mode") == "audio"))
+    check_stop(jid)
     play, info = prepare_play(jid, path, d)
     if _was_cancelled(jid):                # 下载完才发现用户早点了停止：别复活成「可以转写」
         _mark_cancelled(jid, "已停止")
         return
-    _write_live(
+    auto = job.get("batch_language")
+    saved = _write_live(
         jid,
-        status="ready",
+        download_seconds=round(time.monotonic()-started, 3),
+        status="queued" if auto else "ready",
         progress=1.0,
-        message="下载完成，可以转写",
+        message="排队等识别" if auto else "下载完成，可以转写",
+        request=dict(start=0, end=0, language=auto) if auto else None,
         title=(title or path.stem)[:120],
         media=path.name,
         play=play,
         duration=info["duration"],
         has_video=info["has_video"],
     )
-    # 下完就停在这儿，等用户自己点「开始识别」，不自动转
+    if saved and auto:
+        with _wait_lock:
+            current = store.load(jid)
+            if current and current["status"] == "queued":
+                _schedule(current, current["request"])
 
 
 AUDIO_OK = (".mp3", ".m4a", ".aac", ".ogg", ".wav")
@@ -373,127 +366,111 @@ def shift_cues(cues: list[dict], offset: float) -> list[dict]:
     return out
 
 
-def do_transcribe(jid: str, start, end, language: str) -> None:
-    global ORPHANS
+def do_transcribe(jid, start, end, language, run=None, event=None):
     job = store.load(jid)
     if not job:
         return
-    d = store.job_dir(jid)
-    src = d / job["media"]
+    event = event or stop_event(jid)
+    def check():
+        if event.is_set():
+            raise Stopped(jid)
+
+    check()
+    src = store.job_dir(jid) / job["media"]
     start = float(start or 0)
-    end = float(end) if end not in (None, "", 0) else float(job.get("duration") or 0)
-    if end <= start:
-        end = start + 60
-    # 这一轮识别的编号：光凭 jid 认不出自己是哪一轮，取消后重开时上一轮没死透的线程
-    # 会来写新一轮的进度，带上编号对不上就丢。
-    run = next(_RUNSEQ)
-    if not _write_live(jid, status="transcribing", progress=0.0,
-                       message="抽取音频", run=run):
-        return                                      # 排队时就点了停止，别再复活
-    check_stop(jid)
-    wav = d / "audio.wav"
+    end = float(end or job.get("duration") or 0)
+    if end and end <= start:
+        raise ValueError("结束时间必须晚于开始时间")
+    started = time.monotonic()
+    timings = {"queue": round(max(0, time.time()-job.get("queued_at", time.time())), 3)}
+    if not store.update_if(jid, lambda j: j.get("run") == run and
+                           j["status"] in ("queued", "ready"),
+                           status="transcribing", progress=0., message="抽取音频"):
+        return
+    wav = src.parent / "audio.wav"
+    stats = {}
     try:
-        # 长录屏抽音频要一两分钟，这期间点停止也得立刻停：直接杀掉 ffmpeg
-        media.extract_wav(src, wav, start if start > 0 else None, end,
-                          should_stop=lambda: stop_event(jid).is_set())
-    except media.MediaError as e:
-        if "已停止" in str(e):
-            _mark_cancelled(jid)
-            return
-        raise
-    seg_dur = media.probe(wav)["duration"] or (end - start)
-    eng = engines.get_engine()
-    _write_progress(jid, run, message=f"识别中（{eng.name}）")
-    last = _throttle()
+        media.extract_wav(src, wav, start or None, end or None, should_stop=event.is_set)
+        check()
+        duration = media.probe(wav)["duration"] or (end - start)
+        end = min(end, start+duration) if end else start+duration
+        eng = engines.get_engine()
+        timings["extract"] = round(time.monotonic()-started, 3)
+        timings["audio_seconds"] = round(duration, 3)
+        _write_progress(jid, run, message="准备识别", timings=timings)
+        if isinstance(eng, engines.LocalWhisper):
+            load_start = time.monotonic()
+            eng._load()
+            timings["load"] = round(time.monotonic()-load_start, 3)
+        throttle = _throttle()
 
-    def prog(p: float):
-        def apply():
-            check_stop(jid)                    # 点了停止就抛出去，别等转完
-            _write_progress(jid, run, progress=round(p, 3),
-                            message=f"识别中 {p * 100:.0f}%（约 {seg_dur / 60:.1f} 分钟音频）")
-        last(apply)()
+        def progress(p):
+            check()
+            attempt = len(getattr(eng, "last_attempts", [])) + 1
+            throttle(lambda: _write_progress(
+                jid, run, progress=round(p, 3),
+                message=f"第 {attempt} 遍识别 {p:.0%}（约 {duration/60:.1f} 分钟音频）"))()
 
-    # 单开一个线程跑识别，主流程盯着「停止」旗子：
-    # 就算卡死不吐进度，也能马上把界面放出来，不用等它自己结束。
-    box: dict = {}
-
-    def _run():
+        # 唯一工作线程直接持有模型，取消接口只置位。旧轮退出后才能复用设备。
+        t = time.monotonic()
+        options = {}
+        if isinstance(eng, engines.LocalWhisper):
+            def begin_attempt():
+                check()
+                n = len(eng.last_attempts) + 1
+                _write_progress(jid, run, timings=timings, progress=0.,
+                                message=f"第 {n} 遍识别" + ("（换参数重试）" if n > 1 else ""))
+            options["before_attempt"] = begin_attempt
+            options["retry_sparse"] = (job.get("request") or {}).get("retry_sparse", False)
+        cues = eng.transcribe(wav, language, on_progress=progress, duration=duration, **options)
+        check()
+        timings.update(recognize=round(time.monotonic()-t, 3),
+                       attempts=getattr(eng, "last_attempts", []),
+                       device=getattr(eng, "device", None), model=getattr(eng, "model_size", None))
+        t = time.monotonic()
+        if engines.pending(cues or []) and hasattr(eng, "repair"):
+            def repairing(i, total, cue):
+                check()
+                _write_progress(jid, run, timings=timings, message=f"局部补听 {i}/{total}")
+            cues = eng.repair(cues, wav, language, on_progress=repairing)
+            stats = getattr(eng, "last_repair", {}) or {}
+        timings["repair"] = round(time.monotonic()-t, 3)
+        check()
+    finally:
         try:
-            box["cues"] = eng.transcribe(wav, language, on_progress=prog,
-                                         duration=seg_dur)
-            # 唱歌/BGM 段常被压成一句（见 engine.SUSPECT 注释），这里把那几段单独重跑拆开
-            # 判断统一交给 engine.pending：极长句子（30 秒 ≤12 字）也算，别只看 SUSPECT 漏掉
-            n_bad = len(engines.pending(box["cues"] or []))
-            if n_bad and hasattr(eng, "repair"):
-                _write_progress(jid, run, message=f"有 {n_bad} 段像被吞了，逐段重跑")
-
-                def rprog(i, total, cue):
-                    check_stop(jid)
-                    _write_progress(jid, run, message=f"修补吞字段 {i}/{total}")
-
-                box["cues"] = eng.repair(box["cues"], wav, language, on_progress=rprog)
-                stats = getattr(eng, "last_repair", None) or {}
-                if stats.get("failed"):
-                    _write_progress(jid, run, message=f"修补有 {stats['failed']} 段失败，见日志")
-        except Stopped as e:
-            box["err"] = e
-        except Exception as e:                 # noqa: BLE001
-            box["err"] = e
-        finally:
-            global ORPHANS
-            with _orphan_lock:
-                if not box.get("abandoned"):
-                    return
-                ORPHANS = max(0, ORPHANS - 1)
-
-    th = threading.Thread(target=_run, daemon=True)
-    th.start()
-    while th.is_alive():
-        th.join(0.5)
-        if stop_event(jid).is_set():
-            # 和线程自己的收尾抢同一把锁：线程已经退出就不加，免得只加不减把队列卡死
-            with _orphan_lock:
-                if th.is_alive():
-                    box["abandoned"] = True
-                    ORPHANS += 1           # 这个线程还在收尾，等它自己死
-            try:
-                wav.unlink()
-            except OSError:
-                pass
-            _mark_cancelled(jid)
-            return
-    if isinstance(box.get("err"), Stopped):
-        _mark_cancelled(jid)
+            wav.unlink(missing_ok=True)
+        except OSError:
+            _log.warning("临时音频清理失败 %s", jid)
+    cues = shift_cues(cues or [], start)
+    if not cues:
+        store.update_if(jid, lambda j: j.get("run") == run and j["status"] == "transcribing",
+                        status="failed", progress=0, timings=timings,
+                        message="未识别到文字，请检查音频或语言" + ("。已保留上次稿件" if job.get("cues") else ""))
         return
-    if box.get("err"):
-        raise box["err"]
-    cues = shift_cues(box.get("cues") or [], start)
+    msg = f"识别完成，共 {len(cues)} 句"
+    attempts = timings.get("attempts", [])
+    if attempts and max(x["coverage"] for x in attempts) < .55 and not options.get("retry_sparse"):
+        msg += "（字幕覆盖较低，如有漏句可勾选低覆盖重试）"
+    if stats.get("failed"):
+        msg += f"（补听失败 {stats['failed']} 段，已保留原句）"
+    done = store.update_if(jid, lambda j: j.get("run") == run and j["status"] == "transcribing",
+                           status="done", progress=1., message=msg, cues=cues,
+                           timings=timings, repair=stats, indexed=False,
+                           transcribed_range=[round(start, 2), round(end, 2)])
+    if not done:
+        return
+    t = time.monotonic()
+    indexed = False
     try:
-        wav.unlink()
-    except OSError:
-        pass
-    if _was_cancelled(jid):                # 收尾这段时间用户点了停止：别写成完成
-        _mark_cancelled(jid)
-        return
-    done = store.update_if(
-        jid,
-        lambda job: job.get("run") == run and job.get("status") != "cancelled",
-        status="done",
-        progress=1.0,
-        message=f"识别完成，共 {len(cues)} 句",
-        cues=cues,
-        transcribed_range=[round(start, 2), round(end, 2)],
-    )
-    if not done:                           # 被取消或被新一轮顶掉：结果不写
-        return
-    # 入库，之后能在「录屏搜索」里搜到这句话
-    try:
-        job = store.load(jid) or {}
         library.add_doc(job.get("title") or job.get("source") or jid,
-                        job.get("source") or jid,
-                        float(job.get("duration") or 0), cues)
-    except Exception as e:                            # noqa: BLE001
-        print("[library] 入库失败", e)
+                        job.get("source") or jid, float(job.get("duration") or 0), cues)
+        indexed = True
+    except Exception as exc:
+        _log.error("字幕索引失败 %s (%s)", jid, type(exc).__name__)
+        msg += "（搜索入库失败，文字稿已保存）"
+    timings["index"] = round(time.monotonic()-t, 3)
+    store.update_if(jid, lambda j: j.get("run") == run and j["status"] == "done",
+                    indexed=indexed, timings=timings, message=msg)
 
 
 # ---------------------------------------------------------------- 任务接口
@@ -502,6 +479,8 @@ def do_transcribe(jid: str, start, end, language: str) -> None:
 async def api_job_batch(payload: dict):
     """一次贴一堆链接：逐个下载 + 转写 + 入库，不用守着。"""
     raw = payload.get("urls")
+    if not isinstance(raw, (str, list)) or len(raw) > (410000 if isinstance(raw, str) else 50):
+        raise HTTPException(400, "一次最多 50 条，请检查链接长度")
     if isinstance(raw, str):
         lines = raw.splitlines()
     else:
@@ -509,7 +488,11 @@ async def api_job_batch(payload: dict):
     urls = []
     for ln in lines:
         u = ln.strip()
-        if u.startswith("http") and u not in urls:
+        if u and downloader.detect(u) == "bad":
+            raise HTTPException(400, "链接无效或过长")
+        if len(urls) >= 50 and u and u not in urls:
+            raise HTTPException(400, "一次最多 50 条")
+        if u and u not in urls:
             urls.append(u)
     if not urls:
         raise HTTPException(status_code=400, detail="没看到链接")
@@ -519,17 +502,18 @@ async def api_job_batch(payload: dict):
     pairs = []
     for u in urls:
         job = store.create(kind="url", source=u, title=u, status="queued",
-                           message="批量排队中", mode="audio")
+                           message="批量排队中", mode="audio", batch_language=language)
         pairs.append((job["id"], u))
-    Q.put({"kind": "batch", "jid": pairs[0][0], "pairs": pairs, "language": language})
+    for jid, url in pairs:
+        enqueue("download", jid, url=url)
     return {"count": len(pairs), "ids": [p[0] for p in pairs]}
 
 
 @app.post("/api/jobs/url", dependencies=[Depends(require_auth)])
 async def api_job_url(payload: dict):
     url = str(payload.get("url") or "").strip()
-    if not url.startswith("http"):
-        raise HTTPException(status_code=400, detail="链接要 http 开头")
+    if downloader.detect(url) == "bad":
+        raise HTTPException(status_code=400, detail="请输入有效的 HTTP 或 HTTPS 链接")
 
     # 多 P 视频：几个 P 就建几个任务，不然只会转第 1 P
     pages = []
@@ -560,23 +544,27 @@ async def api_job_file(file: UploadFile):
                        title=(file.filename or "上传文件")[:120], status="working",
                        message="正在接收文件")
     d = store.job_dir(job["id"])
-    safe = re.sub(r"[^\w.\-]", "_", Path(file.filename or "src.mp4").name) or "src.mp4"
+    safe = re.sub(r"[^\w.\-]", "_", Path(file.filename or "src.mp4").name)[-120:] or "src.mp4"
     dst = d / ("up_" + safe)
-    total = 0
-    with open(dst, "wb") as f:
-        while True:
-            chunk = await file.read(1024 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
-            total += len(chunk)
-    if total == 0:
-        store.update(job["id"], status="failed", message="空文件")
-        raise HTTPException(status_code=400, detail="空文件")
-    play, info = prepare_play(job["id"], dst, d)
-    return store.update(job["id"], status="ready", progress=1.0, media=dst.name,
-                        play=play, duration=info["duration"],
-                        has_video=info["has_video"], message="好了，可以转写")
+    try:
+        with open(dst, "wb") as f:
+            while chunk := await file.read(1024 * 1024):
+                check_stop(job["id"])
+                f.write(chunk)
+            if not f.tell():
+                raise ValueError("空文件")
+        play, info = await run_in_threadpool(prepare_play, job["id"], dst, d)
+        _write_live(job["id"], status="ready", progress=1., media=dst.name,
+                    play=play, duration=info["duration"], has_video=info["has_video"],
+                    message="好了，可以转写")
+    except Stopped:
+        pass
+    except Exception as exc:
+        _write_live(job["id"], status="failed", message=f"上传失败：{exc}"[:300])
+    finally:
+        with _wait_lock:
+            STOP.pop(job["id"], None)
+    return store.load(job["id"])
 
 
 @app.get("/api/jobs", dependencies=[Depends(require_auth)])
@@ -595,41 +583,69 @@ async def api_job(jid: str, light: int = 0):
 
 def trim(job: dict) -> dict:
     out = {k: v for k, v in job.items() if k != "cues"}
+    if job.get("status") == "queued" and (event := _active.get("event")) and event.is_set():
+        out["message"] = "等待上一轮识别释放设备"
     out["cue_count"] = len(job.get("cues") or [])
     return out
 
 
 @app.delete("/api/jobs/{jid}", dependencies=[Depends(require_auth)])
 async def api_job_delete(jid: str):
-    store.delete(jid)
+    with _wait_lock:
+        if (store.load(jid) or {}).get("status") in {"queued", "transcribing", "working", "downloading"}:
+            raise HTTPException(409, "请先停止任务")
+        store.delete(jid)
     return {"ok": True}
 
 
 @app.post("/api/jobs/{jid}/cancel", dependencies=[Depends(require_auth)])
 async def api_cancel(jid: str):
     """停止：正在转的、正在下的、还在排队的，都能停。"""
-    job = store.load(jid)
-    if not job:
-        raise HTTPException(status_code=404, detail="没有这个任务")
-    if job.get("status") in ("done", "failed", "cancelled", "ready"):
-        return {"ok": True, "job": trim(job)}
-    stop_event(jid).set()
-    _deq_trans(jid)                 # 允许用户停了以后再重新排识别
-    _mark_cancelled(jid)            # 立刻标成已停止，页面下一次轮询就看到，不等后台线程收尾
-    return {"ok": True, "job": trim(store.load(jid) or job)}
+    with _wait_lock:
+        job = store.load(jid)
+        if not job:
+            raise HTTPException(404, "没有这个任务")
+        stopped = store.update_if(
+            jid, lambda j: j["status"] in {"working", "queued", "downloading", "transcribing"},
+            status="cancelled", message="已停止（这段没转完，重新转即可）", progress=0.)
+        if stopped:
+            stop_event(jid).set()
+            WAITING.discard((jid, job.get("run")))
+        return {"ok": True, "job": trim(stopped or store.load(jid) or job)}
+
+
+def _schedule(job, request):
+    jid = job["id"]
+    run = int(job.get("run") or 0) + 1
+    if not store.update_if(jid, lambda j: j.get("run") == job.get("run") and
+                           j["status"] == job["status"], run=run, request=request,
+                           status="queued", queued_at=time.time(), progress=0.,
+                           timings={}, repair={}, message="排队等识别"):
+        raise HTTPException(409, "任务状态已变化，请刷新")
+    enqueue("transcribe", jid, run=run, **request)
 
 
 @app.post("/api/jobs/{jid}/transcribe", dependencies=[Depends(require_auth)])
 async def api_transcribe(jid: str, payload: dict):
-    job = store.load(jid)
-    if not job:
-        raise HTTPException(status_code=404, detail="没有这个任务")
-    start = float(payload.get("start") or 0)
-    end = payload.get("end")
-    end = float(end) if end not in (None, "") else 0.0
-    lang = str(payload.get("language") or "zh")
-    store.update(jid, status="queued", message="排队等识别", progress=0.0)
-    enqueue("transcribe", jid, start=start, end=end, language=lang)
+    with _wait_lock:
+        job = store.load(jid)
+        if not job:
+            raise HTTPException(404, "没有这个任务")
+        if job["status"] not in {"ready", "done", "failed", "cancelled"}:
+            raise HTTPException(409, "任务已经在处理")
+        if not _has_media(job):
+            raise HTTPException(409, "没有可识别的文件，请重新下载或上传")
+        try:
+            start = float(payload.get("start") or 0)
+            end = float(payload.get("end") or 0)
+        except (ValueError, TypeError):
+            raise HTTPException(400, "请检查时间格式")
+        if (not math.isfinite(start+end) or start < 0 or (end and end <= start)
+                or (job.get("duration") and start >= job["duration"])):
+            raise HTTPException(400, "请检查起止时间")
+        request = dict(start=start, end=end, language=str(payload.get("language", "zh")),
+                       retry_sparse=payload.get("retry_sparse") is True)
+        _schedule(job, request)
     return {"ok": True}
 
 
@@ -773,10 +789,10 @@ def _quote(s: str) -> str:
 
 @app.get("/api/health")
 async def api_health():
-    return {"ok": True, "engine": engines.get_engine().name,
-            "queue": len([j for j in list(WAITING)
-                          if (store.load(j) or {}).get("status") != "cancelled"]),
-            "auth": bool(PASSWORD)}
+    with _wait_lock:
+        return {"ok": _worker.is_alive(), "engine": engines.get_engine().name,
+                "queue": len(WAITING), "draining": bool(_active and _active["event"].is_set()),
+                "auth": bool(PASSWORD), "revision": "local-slices-1"}
 
 
 # ---------------------------------------------------------------- 字幕库（搜索）
@@ -841,15 +857,6 @@ async def index():
     return HTMLResponse(f.read_text(encoding="utf-8"))
 
 
-@app.on_event("startup")
-async def _startup():
-    try:
-        n = store.purge_older_than(KEEP_DAYS)
-        if n:
-            print(f"[cleanup] 清掉了 {n} 个过期任务")
-    except Exception as e:                            # noqa: BLE001
-        print("[cleanup] 失败", e)
-
-
+# 清理只在独立维护时执行，启动与恢复均不移动历史文件。
 # 所有函数都定义完了再恢复，否则 worker 会在 do_download 还没定义时就去调它
 _recover_stuck()

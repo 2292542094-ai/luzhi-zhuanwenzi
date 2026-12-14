@@ -162,6 +162,8 @@ https://www.bilibili.com/video/BV..." style="width:100%;box-sizing:border-box"><
         <button class="primary" id="btnGo">开始识别</button>
         <button class="small" id="btnStop" disabled>停止</button>
       </div>
+      <label class="hint"><input type="checkbox" id="retrySparse"> 低覆盖时换参数重跑整段（最多 3 遍）</label>
+      <div class="hint">默认只补听可疑片段。整段没有识别出文字时会自动重试。</div>
       <div class="bar"><i id="prog"></i></div>
       <div class="hint" id="jobMsg"></div>
     </div>
@@ -337,45 +339,68 @@ $('btnNdClose').onclick = () => $('netdisk').classList.add('hidden');
 
 // ---------- 任务 ----------
 async function openJob(id){
+  stopPoll();
+  const opening = pollVersion;
   const job = await api('api/jobs/' + id);
+  if(opening !== pollVersion) return;
   cur = job;
   if(job.status === 'ready' || job.status === 'done' || job.status === 'failed'){
     const list = await api('api/jobs?limit=30');
+    if(opening !== pollVersion) return;
     window.__jobs = list.jobs;
   }
   renderJob(job);
   startPoll(id);
 }
+let pollVersion = 0;
+function stopPoll(){
+  pollVersion++;
+  clearTimeout(timer);
+}
 function startPoll(id){
-  clearInterval(timer);
-  let lastList = Date.now();
-  timer = setInterval(async () => {
+  stopPoll();
+  const version = pollVersion;
+  let lastList = Date.now(), errors = 0;
+  const current = () => version === pollVersion && cur?.id === id;
+  async function tick(){
     try{
-      // 轮询只要轻量信息（不带几千句字幕），页面才不卡
       const light = await api('api/jobs/' + id + '?light=1');
-      if(!cur || cur.id !== light.id) return;
-      // 历史列表也跟着动（多 P 一次建好几个任务，不刷就看不见）
-      if(Date.now() - lastList > 4000){ lastList = Date.now(); loadJobs(); }
-      const settled = ['ready','done','failed','cancelled'].includes(light.status);
-      if(settled){
-        const full = await api('api/jobs/' + id);   // 结束了拿一次全量
-        cur = full; renderJob(full); loadJobs(); clearInterval(timer); return;
+      if(!current()) return;
+      if(['ready','done','failed','cancelled'].includes(light.status)){
+        const full = await api('api/jobs/' + id);
+        if(!current()) return;
+        cur = full; renderJob(full); loadJobs();
+        if(full.status !== 'done' || full.indexed !== false || full.timings?.index != null || Date.now()-lastList > 35000) return;
+      }else{
+        if(Date.now() - lastList > 4000){ lastList = Date.now(); loadJobs(); }
+        Object.assign(cur, light); renderJob(cur);
       }
-      cur = Object.assign({}, cur, light);
-      renderJob(cur);
-    }catch(e){ clearInterval(timer); }
-  }, 1500);
+      errors = 0;
+    }catch(e){
+      if(!current()) return;
+      errors++;
+      $('jobMsg').textContent = errors >= 5 ? '连接中断，请重新打开这条任务' : '连接中断，正在重试…';
+      if(errors >= 5) return;
+    }
+    if(current()) timer = setTimeout(tick, Math.min(10000, 1500 * 2**errors));
+  }
+  tick();
 }
 function renderJob(job){
   $('jobBox').classList.remove('hidden');
   $('jobTitle').textContent = job.title || job.source || '任务';
   $('jobMeta').textContent = job.duration ? ('时长 ' + fmt(job.duration)) : '';
   $('jobMsg').textContent = job.message || '';
+  if(job.status === 'done' && job.timings?.recognize != null){
+    const t = job.timings, r = job.repair || {};
+    $('jobMsg').textContent += ' · 主识别 ' + fmt(t.recognize) +
+      '（' + (t.attempts?.length || 1) + ' 遍） · 补听 ' + (r.attempted || 0) + ' 段 ' + fmt(t.repair);
+  }
   $('prog').style.width = Math.round((job.progress||0)*100) + '%';
 
   const busy = ['queued','downloading','working','transcribing'].includes(job.status);
   // 停掉或失败之后必须还能重新点「开始识别」，不然停一次就废了
-  const canStart = ['ready','done','failed','cancelled'].includes(job.status);
+  const canStart = !!job.media && ['ready','done','failed','cancelled'].includes(job.status);
   $('btnGo').disabled = busy || !canStart;
   const sb = $('btnStop');
   sb.disabled = !busy;
@@ -390,7 +415,8 @@ function renderJob(job){
     if(!pw.querySelector('.bar')) pw.innerHTML = '<div class="muted">正在准备文件…</div>';
   }else if(job.play || job.media){
     const src = 'api/jobs/' + job.id + '/media';
-    if(!pw.querySelector('video,audio')){
+    if(pw.dataset.id !== job.id || !pw.querySelector('video,audio')){
+      pw.dataset.id = job.id;
       pw.innerHTML = job.has_video === false
         ? `<audio controls preload="metadata" src="${src}"></audio>`
         : `<video controls playsinline preload="metadata" src="${src}"></video>`;
@@ -398,12 +424,15 @@ function renderJob(job){
   }
   // 结果
   const cues = job.cues || [];
+  if(cues.length && job.status !== 'done') $('jobMsg').textContent += ' · 下方保留上次稿件';
   $('resultCard').classList.remove('hidden');
-  if(!cues.length && job.status !== 'done'){
+  if(!cues.length){
+    $('cues').replaceChildren();
+    $('cues').dataset.sig = '';
     $('resultCard').classList.add('hidden');
   }
   if(cues.length){
-    const sig = job.id + '|' + cues.length + '|' + (cues[cues.length-1] || {}).text;
+    const sig = job.id + '|' + job.run + '|' + job.status + '|' + cues.length + '|' + (cues[cues.length-1] || {}).text;
     if($('cues').dataset.sig !== sig){               // 没变就别重画，几千句很有关系
       $('cueCount').textContent = '共 ' + cues.length + ' 句';
       $('cues').innerHTML = cues.map((c,i)=>`
@@ -465,27 +494,25 @@ async function clipSegment(c){
 $('btnGo').onclick = async () => {
   const start = parseT($('tStart').value) ?? 0;
   const end = parseT($('tEnd').value) ?? '';
+  const id = cur.id;
+  stopPoll();
   $('btnGo').disabled = true;
   try{
     await api(`api/jobs/${cur.id}/transcribe`, {method:'POST',
-      body: JSON.stringify({start, end, language: $('lang').value})});
-    startPoll(cur.id);
-  }catch(e){ toast(e.message); $('btnGo').disabled = false; }
+      body: JSON.stringify({start, end, language: $('lang').value, retry_sparse: $('retrySparse').checked})});
+    if(cur?.id === id) startPoll(id);
+  }catch(e){ toast(e.message); if(cur?.id === id) startPoll(id); }
 };
 $('btnStop').onclick = async () => {
   if(!cur) return;
+  const id = cur.id;
+  stopPoll();
   $('btnStop').disabled = true;
-  $('btnStop').textContent = '停止中…';
   try{
-    const r = await api(`api/jobs/${cur.id}/cancel`, {method:'POST'});
-    if(r && r.job){ cur = Object.assign({}, cur, r.job); }
-    cur.status = 'cancelled'; cur.message = (r && r.job && r.job.message) || '已停止';
-    renderJob(cur);
-    clearInterval(timer);              // 已经停了，别再轮询
+    const r = await api('api/jobs/' + id + '/cancel', {method:'POST'});
+    if(cur?.id === id && r.job){ Object.assign(cur, r.job); renderJob(cur); }
   }catch(e){ toast(e.message); }
-  finally{
-    setTimeout(()=>{ $('btnStop').disabled = false; $('btnStop').textContent = '停止'; }, 1500);
-  }
+  if(cur?.id === id) startPoll(id);
 };
 function download(fmt){
   if(!cur) return;
@@ -494,7 +521,7 @@ function download(fmt){
 $('btnDocx').onclick = () => download('docx');
 $('btnSrt').onclick = () => download('srt');
 $('btnTxt').onclick = () => download('txt');
-$('btnClose').onclick = () => { $('jobBox').classList.add('hidden'); clearInterval(timer); };
+$('btnClose').onclick = () => { $('jobBox').classList.add('hidden'); stopPoll(); };
 
 // ---------- 历史 ----------
 async function loadJobs(){
@@ -504,7 +531,7 @@ async function loadJobs(){
     $('jobs').innerHTML = jobs.map(j => `
       <div class="job" data-id="${j.id}">
         <span class="t">${escapeHtml(j.title || j.source)}</span>
-        <span class="d">${j.cue_count ? j.cue_count + ' 句' : (j.status === 'failed' ? '失败' : (j.status === 'cancelled' ? '已停止' : '进行中'))}</span>
+        <span class="d">${j.status === 'done' ? j.cue_count + ' 句' : ({ready:'待识别',queued:'排队中',failed:'失败',cancelled:'已停止',downloading:'下载中',transcribing:'识别中'})[j.status] || '处理中'}</span>
       </div>`).join('');
   }catch(e){ /* 忽略 */ }
 }

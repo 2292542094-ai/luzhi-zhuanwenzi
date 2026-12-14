@@ -24,18 +24,22 @@ def _run(args: list[str], timeout: int = 7200, should_stop=None) -> subprocess.C
         return p
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                             text=True, errors="replace")
-    deadline = time.time() + timeout
-    while proc.poll() is None:
-        if should_stop():
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            if should_stop():
+                raise MediaError("已停止")
+            if time.monotonic() >= deadline:
+                raise MediaError("ffmpeg 超时")
+            try:
+                _, err = proc.communicate(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.poll() is None:
             proc.kill()
-            proc.wait()
-            raise MediaError("已停止")
-        if time.time() > deadline:
-            proc.kill()
-            proc.wait()
-            raise MediaError("ffmpeg 超时")
-        time.sleep(0.2)
-    err = (proc.stderr.read() if proc.stderr else "") or ""
+            proc.communicate()
     if proc.returncode != 0:
         raise MediaError(err[-500:] or "ffmpeg failed")
     return subprocess.CompletedProcess(args, 0, "", err)
@@ -46,7 +50,7 @@ def probe(path: str | Path) -> dict:
     p = subprocess.run(
         [FFPROBE, "-v", "error", "-print_format", "json",
          "-show_format", "-show_streams", str(path)],
-        capture_output=True, text=True, errors="replace",
+        capture_output=True, text=True, errors="replace", timeout=60,
     )
     if p.returncode != 0:
         raise MediaError((p.stderr or "ffprobe failed")[-300:])

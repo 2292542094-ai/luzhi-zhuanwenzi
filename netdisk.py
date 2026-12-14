@@ -38,10 +38,13 @@ class NetdiskError(RuntimeError):
 # ---------------------------------------------------------------- 认链接
 
 def kind_of(url: str) -> str | None:
-    u = (url or "").lower()
-    if "quark.cn" in u:
+    try:
+        u = urllib.parse.urlsplit(url).hostname or ""
+    except ValueError:
+        return None
+    if u == "quark.cn" or u.endswith(".quark.cn"):
         return "quark"
-    if "pan.baidu.com" in u:
+    if u == "pan.baidu.com":
         return "baidu"
     return None
 
@@ -234,6 +237,8 @@ def _stream(url: str, dst: Path, on_progress=None,
                               allow_redirects=True)
                     try:
                         if r.status_code == 416 and start > 0:
+                            if total is not None and got < total:
+                                raise NetdiskError("文件提前结束")
                             n = 0
                             break                        # 已经到尾巴了
                         if r.status_code == 403:
@@ -245,6 +250,14 @@ def _stream(url: str, dst: Path, on_progress=None,
                         if r.status_code >= 400:
                             raise NetdiskError(f"下文件时 HTTP {r.status_code}")
                         crange = r.headers.get("Content-Range") or ""
+                        if r.status_code == 206:
+                            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", crange)
+                            if not match or int(match[1]) != start or int(match[2]) > end:
+                                raise NetdiskError("分块范围错误，已停止下载")
+                            if total is not None and total != int(match[3]):
+                                raise NetdiskError("文件长度发生变化")
+                        elif start or r.status_code != 200:
+                            raise NetdiskError("服务器没有返回要求的分块")
                         if "/" in crange:
                             whole = crange.rsplit("/", 1)[1].strip()
                             if whole.isdigit():
@@ -262,8 +275,13 @@ def _stream(url: str, dst: Path, on_progress=None,
                             r.close()
                         except Exception:               # noqa: BLE001
                             pass
-                    if n > 0:
-                        break
+                    if r.status_code == 200:
+                        if not n:
+                            raise NetdiskError("网盘给的是空文件")
+                        return dst
+                    if n != int(match[2]) - start + 1 or n <= 0:
+                        raise NetdiskError("分块数据不完整")
+                    break
                 if blocked and n == 0:
                     blocked_rounds += 1
                     if blocked_rounds > 6:
@@ -275,7 +293,7 @@ def _stream(url: str, dst: Path, on_progress=None,
                     time.sleep(2 * (attempt + 1))
                     continue                             # 同一段重来
                 blocked_rounds = 0
-                if n == 0 or (total and got >= total) or n < end - start + 1:
+                if n == 0 or (total and got >= total):
                     break
                 start += n
                 time.sleep(0.4)                          # 连续要 chunk 会被百度掐

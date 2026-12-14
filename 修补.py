@@ -63,7 +63,7 @@ def run(filters: list[str], dry: bool) -> None:
         if dry:
             continue
 
-        media_path = d / job["media"]
+        media_path = d / (job.get("media") or "")
         if not media_path.is_file():
             print("   媒体文件不在，跳过")
             continue
@@ -98,11 +98,18 @@ def run(filters: list[str], dry: bool) -> None:
                 pass
 
         bad_after = len(engines.pending(new_cues))
-        if len(new_cues) <= len(cues):
+        stats = eng.last_repair
+        if stats["failed"]:
+            print(f"   补听失败 {stats['failed']} 段，原句保留")
+        if not stats["fixed"]:
             print(f"   没拆出新句，保持原样（{bad_after} 段仍可疑）")
             continue
-        store.update(d.name, cues=new_cues,
-                     message=f"已修补吞字段（{bad_before} → {bad_after}）")
+        saved = store.update_if(d.name, lambda j: j.get("updated") == job.get("updated"),
+                                cues=new_cues, repair=stats,
+                                message=f"已修补吞字段（{bad_before} → {bad_after}），失败 {stats['failed']} 段")
+        if not saved:
+            print("   任务已变化，不覆盖新稿")
+            continue
         try:
             library.add_doc(title, job.get("source") or d.name,
                             float(job.get("duration") or 0), new_cues)
@@ -124,4 +131,4 @@ def run(filters: list[str], dry: bool) -> None:
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    run(args, "--dry" in sys.argv)
+    run(args, "--dry" in sys.argv or "--dry-run" in sys.argv)

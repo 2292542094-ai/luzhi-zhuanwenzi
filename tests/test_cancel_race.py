@@ -35,7 +35,9 @@ def _no_ffmpeg(monkeypatch, tmp_path):
 def _job(**fields):
     base = dict(status="ready", media="up_x.mp4", duration=10.0, title="回归用例")
     base.update(fields)
-    return store.create(**base)
+    job = store.create(**base)
+    (store.job_dir(job["id"]) / base["media"]).touch()
+    return job
 
 
 def _wait(jid, statuses=("done", "failed", "cancelled"), timeout=20):

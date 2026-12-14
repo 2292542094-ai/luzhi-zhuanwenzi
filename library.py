@@ -57,6 +57,7 @@ def add_doc(title: str, source: str, duration: float, cues: list[dict]) -> int:
     rows = [(float(c["start"]), float(c["end"]), (c["text"] or "").strip()) for c in cues]
     rows = [r for r in rows if r[2]]
     with _conn() as c:
+        c.execute("BEGIN IMMEDIATE")
         if source:
             old = c.execute("SELECT id FROM docs WHERE source = ?", (source,)).fetchall()
             for r in old:

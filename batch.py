@@ -112,7 +112,7 @@ def transcribe(path: Path) -> list[dict]:
     eng = engine.get_engine()
     cues: list[dict] = []
     t0 = time.time()
-    for seg in eng.transcribe(str(path), language="zh", progress=lambda p: None):
+    for seg in eng.transcribe(str(path), language="zh", on_progress=lambda p: None):
         cues.append({"start": seg["start"], "end": seg["end"], "text": seg["text"].strip()})
         if len(cues) % 50 == 0:
             log(f"    ...{len(cues)} 句 / 已到 {docx_out.fmt_ts(seg['end'])}")

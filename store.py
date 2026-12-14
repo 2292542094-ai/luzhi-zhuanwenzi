@@ -36,7 +36,14 @@ def save(job: dict) -> dict:
     d = job_dir(job["id"])
     tmp = d / "job.json.tmp"
     tmp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, d / "job.json")
+    for delay in (.02, .05, .1, .2, None):
+        try:
+            os.replace(tmp, d / "job.json")
+            break
+        except PermissionError:
+            if delay is None:
+                raise
+            time.sleep(delay)
     return job
 
 
@@ -46,7 +53,9 @@ def load(job_id: str) -> dict | None:
         return None
     try:
         return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError) as exc:
+        import logging
+        logging.getLogger("uvicorn.error").warning("任务记录不可读 %s (%s)", p.parent.name, type(exc).__name__)
         return None
 
 
@@ -87,7 +96,7 @@ def update_if(job_id: str, cond, **fields) -> dict | None:
         return save(job)
 
 
-def list_jobs(limit: int = 30) -> list[dict]:
+def list_jobs(limit: int | None = 30) -> list[dict]:
     out = []
     for p in JOBS.iterdir():
         if not p.is_dir():
@@ -99,12 +108,16 @@ def list_jobs(limit: int = 30) -> list[dict]:
     return out[:limit]
 
 
-def delete(job_id: str) -> None:
-    import shutil
+def recycle(path: Path) -> None:
+    target = DATA / "_回收站" / time.strftime("%Y-%m-%d")
+    target.mkdir(parents=True, exist_ok=True)
+    path.rename(target / (new_id() + "-" + path.name))
 
+
+def delete(job_id: str) -> None:
     d = JOBS / job_id
     if d.exists():
-        shutil.rmtree(d, ignore_errors=True)
+        recycle(d)
 
 
 def purge_older_than(days: float = 7.0) -> int:
@@ -115,15 +128,13 @@ def purge_older_than(days: float = 7.0) -> int:
         if not p.is_dir():
             continue
         j = load(p.name)
-        if j and j.get("created", 0) < cutoff:
-            import shutil
-
-            shutil.rmtree(p, ignore_errors=True)
+        if j and j.get("status") in {"done", "failed", "cancelled"} and j.get("updated", 0) < cutoff:
+            recycle(p)
             n += 1
     for p in CLIPS.iterdir():
         try:
             if p.is_file() and p.stat().st_mtime < cutoff:
-                p.unlink()
+                recycle(p)
         except OSError:
             pass
     return n

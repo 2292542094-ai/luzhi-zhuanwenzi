@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import os
+import time
+import wave
 import shutil
 import sys
 import tempfile
@@ -209,22 +211,35 @@ class LocalWhisper:
         return out
 
     def transcribe(self, wav: str | Path, language: str = "zh",
-                   on_progress=None, duration: float | None = None) -> list[dict]:
+                   on_progress=None, duration: float | None = None, retry_sparse: bool = True,
+                   before_attempt=None) -> list[dict]:
         """多组参数里挑质量最好的一组，而不是「第一组有字就交差」。
 
         老逻辑只要句数不为 0 就返回，于是 88 秒的开头被幻觉成一句废话也能过关。
         """
         best: list[dict] = []
         best_q: dict | None = None
+        self.last_attempts = []
+        seen = set()
         for opts in ATTEMPTS:
+            key = (opts["vad_filter"], opts.get("language", language) or None)
+            if key in seen:
+                continue
+            seen.add(key)
+            if before_attempt:
+                before_attempt()
+            started = time.monotonic()
             kwargs = {"language": language, **opts}
             cues = self._run(wav, on_progress=on_progress, **kwargs)
             q = quality(cues, duration)
+            self.last_attempts.append(dict(seconds=round(time.monotonic()-started, 3),
+                                           coverage=q["coverage"], cues=len(cues),
+                                           vad=opts["vad_filter"], auto="language" in opts))
             if cues and (best_q is None or q["score"] > best_q["score"]):
                 best, best_q = cues, q
             # 覆盖够了就用，别再整片重跑。几处吞字段交给 repair 单独重听；
             # 为了「bad < 3」把整片重转 2 遍，会让长录屏慢 3 倍（2026-12-13 修）。
-            if cues and q["coverage"] >= 0.55:
+            if cues and (not retry_sparse or q["coverage"] >= 0.55):
                 break
         return best
 
@@ -236,47 +251,44 @@ class LocalWhisper:
         只重跑可疑的那几段，不动其余内容，所以比整片重转便宜得多。
         slicer(start, end) -> wav 路径：给了就用外部切好的小片段（长录屏别整片抽 wav）。
         """
+        self.last_repair = dict(attempted=0, fixed=0, failed=0, intervals=[])
         if not cues or (os.environ.get("ASR_REPAIR") or "1").lower() in ("0", "off", "false", "no"):
             return cues
-        src, cleanup = ("", None)
-        if slicer is None:
-            if not wav:
-                return cues
-            src, cleanup = _ascii_copy(wav)
-        # 这一段修补的账：试了几段、修好几段、炸了几段。炸掉的不许悄悄吞。
-        self.last_repair = {"attempted": 0, "fixed": 0, "failed": 0}
-        try:
-            model = self._load()
-            for _ in range(max(1, rounds)):
-                todo = pending(cues)
-                if not todo:
-                    break
-                fixed = 0
-                for i, cue in enumerate(todo):
-                    if on_progress:
-                        on_progress(i + 1, len(todo), cue)
-                    self.last_repair["attempted"] += 1
-                    try:
-                        segs = self._clip_seg(model, src, cue, language, slicer)
-                    except Exception as exc:              # noqa: BLE001
-                        # 一段切片/重听炸了只损失这一段，别的可疑段接着修
-                        self.last_repair["failed"] += 1
-                        print("[修补] %.1f-%.1fs 重听失败：%r" %
-                              (cue["start"], cue["end"], exc), file=sys.stderr)
-                        continue
-                    if not segs:
-                        continue
-                    # 字没变多说明这段本来就没什么内容，别动
-                    if sum(_nchars(s["text"]) for s in segs) <= _nchars(cue["text"]) * 1.5:
-                        continue
-                    cues = _splice(cues, cue, segs)
-                    fixed += 1
-                    self.last_repair["fixed"] += 1
-                if not fixed:
-                    break
-        finally:
-            if cleanup:
-                shutil.rmtree(cleanup, ignore_errors=True)
+        if slicer is None and not wav:
+            return cues
+        src = str(wav or "")
+        tried = set()
+        model = self._load()
+        for _ in range(max(1, rounds)):
+            todo = [c for c in pending(cues) if (c["start"], c["end"]) not in tried]
+            if not todo:
+                break
+            fixed = 0
+            for i, cue in enumerate(todo):
+                if on_progress:
+                    on_progress(i + 1, len(todo), cue)
+                key = (cue["start"], cue["end"])
+                tried.add(key)
+                self.last_repair["intervals"].append(key)
+                self.last_repair["attempted"] += 1
+                try:
+                    segs = self._clip_seg(model, src, cue, language, slicer)
+                except Exception as exc:              # noqa: BLE001
+                    # 一段切片/重听炸了只损失这一段，别的可疑段接着修
+                    self.last_repair["failed"] += 1
+                    print("[修补] %.1f-%.1fs 重听失败：%r" %
+                          (cue["start"], cue["end"], exc), file=sys.stderr)
+                    continue
+                if not segs:
+                    continue
+                # 字没变多说明这段本来就没什么内容，别动
+                if sum(_nchars(s["text"]) for s in segs) <= _nchars(cue["text"]) * 1.5:
+                    continue
+                cues = _splice(cues, cue, segs)
+                fixed += 1
+                self.last_repair["fixed"] += 1
+            if not fixed:
+                break
         return cues
 
     def _clip_seg(self, model, wav: str, cue: dict, language: str, slicer=None) -> list[dict]:
@@ -287,7 +299,7 @@ class LocalWhisper:
         if slicer is not None:
             part = slicer(start, end)
             if not part:
-                return []
+                raise EngineError("切片未生成")
             try:
                 return self._clip_file(model, str(part), start, end, language)
             finally:
@@ -299,63 +311,46 @@ class LocalWhisper:
 
     def _clip_file(self, model, path: str, offset: float, limit: float,
                    language: str) -> list[dict]:
-        part_src, part_cleanup = _ascii_copy(path)
-        try:
-            segments, _info = model.transcribe(
-                part_src,
-                language=(language or None),
-                beam_size=5,
-                vad_filter=False,
-                condition_on_previous_text=False,
-                temperature=[0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
-            )
-            out = []
-            for s in segments:
-                text = (s.text or "").strip()
-                if not text:
-                    continue
-                a, b = float(s.start) + offset, float(s.end) + offset
-                a, b = max(offset, a), min(limit, b)
-                if b > a:
-                    out.append({"start": round(a, 2), "end": round(b, 2), "text": text})
-            return out
-        except Exception:                    # noqa: BLE001  单段失败不影响整体
-            return []
-        finally:
-            if part_cleanup:
-                shutil.rmtree(part_cleanup, ignore_errors=True)
-
+        return self._recognize_part(model, _samples(path), offset, limit, language)
 
     def _clip(self, model, wav: str, cue: dict, language: str) -> list[dict]:
-        """只重跑 cue 覆盖的那一小段。"""
         start, end = float(cue["start"]), float(cue["end"])
-        if end - start < 1.0:
-            return []
-        kwargs = dict(
-            language=(language or None),
-            beam_size=5,
-            vad_filter=False,
-            condition_on_previous_text=False,
-            temperature=[0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
-        )
-        try:
-            segments, _info = model.transcribe(
-                str(wav), clip_timestamps=[start, end], **kwargs)
-        except (TypeError, ValueError):
-            return []
+        audio = _samples(wav, start, end)
+        return self._recognize_part(model, audio, start, end, language)
+
+    @staticmethod
+    def _recognize_part(model, audio, offset, limit, language):
+        # 传已切好的数组。传完整文件路径会让 faster-whisper 每次先解码整场。
+        segments, _ = model.transcribe(
+            audio, language=language or None, beam_size=5, vad_filter=False,
+            condition_on_previous_text=False, temperature=[0., .2, .4, .6, .8, 1.])
         out = []
-        for s in segments:
-            text = (s.text or "").strip()
-            if not text:
-                continue
-            a, b = float(s.start), float(s.end)
-            # 有的版本返回相对时间，这里按相对处理
-            if b <= (end - start) + 0.5 and a < start - 0.5:
-                a, b = a + start, b + start
-            a, b = max(start, a), min(end, b)
-            if b > a:
-                out.append({"start": round(a, 2), "end": round(b, 2), "text": text})
+        for seg in segments:
+            text = (seg.text or "").strip()
+            a = round(max(offset, offset + float(seg.start)), 2)
+            b = round(min(limit, offset + float(seg.end)), 2)
+            if text and b > a:
+                out.append(dict(start=a, end=b, text=text))
         return out
+
+
+def _samples(path, start=0., end=None):
+    """只读取 extract_wav 输出的目标帧，时间相对当前任务选区。"""
+    import numpy as np
+    with wave.open(str(path), "rb") as stream:
+        if (stream.getframerate(), stream.getnchannels(), stream.getsampwidth()) != (16000, 1, 2):
+            raise EngineError("修补需要 16kHz 单声道 16 位 WAV")
+        first = max(0, round(start * 16000))
+        last = stream.getnframes()
+        if end is not None:
+            last = min(last, round(end * 16000))
+        if last <= first:
+            raise EngineError("修补区间超出音频")
+        stream.setpos(first)
+        data = stream.readframes(last - first)
+        if len(data) != 2 * (last - first):
+            raise EngineError("修补音频不完整")
+    return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.
 
 
 def _splice(cues: list[dict], cue: dict, segs: list[dict]) -> list[dict]:
